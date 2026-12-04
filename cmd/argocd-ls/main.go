@@ -1,7 +1,7 @@
 package main
 
 import (
-	"github.com/lazysnail1024/zed-argocd/internal/cli"
+	"github.com/lazysnail1024/argocd-lsp/internal/cli"
 	"os"
 )
 

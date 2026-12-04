@@ -2,8 +2,8 @@ package cli
 
 import (
 	"context"
-	"github.com/lazysnail1024/zed-argocd/internal/analysis"
-	"github.com/lazysnail1024/zed-argocd/internal/workspace"
+	"github.com/lazysnail1024/argocd-lsp/internal/analysis"
+	"github.com/lazysnail1024/argocd-lsp/internal/workspace"
 )
 
 type parsedFile struct {

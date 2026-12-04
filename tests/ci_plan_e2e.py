@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 def main():
  p=argparse.ArgumentParser();p.add_argument('--output',type=Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=False);rows=[]
- cases=[('docs',[['M','README.md']],False),('mixed',[['M','README.md'],['M','cmd/main.go']],True),('snippet',[['M','editors/zed/snippets/yaml.json']],True),('header',[['M','vendor/x.h']],True),('unknown',[['M','new-file']],True),('rename',[['R100','README.md','other.md']],True),('delete',[['D','README.md']],True),('empty',[],True),('failed',None,True)]
+ cases=[('docs',[['M','README.md']],False),('mixed',[['M','README.md'],['M','cmd/main.go']],True),('catalog',[['M','compat/catalog.lock.json']],True),('header',[['M','vendor/x.h']],True),('unknown',[['M','new-file']],True),('rename',[['R100','README.md','other.md']],True),('delete',[['D','README.md']],True),('empty',[],True),('failed',None,True)]
  for name,changes,full in cases:
   source=a.output/(name+'.json');source.write_text(json.dumps(changes));command=[sys.executable,str(ROOT/'tools/ci_plan.py'),'classify','--changes',str(source)];r=subprocess.run(command,capture_output=True,timeout=10);(a.output/(name+'.stdout')).write_bytes(r.stdout);(a.output/(name+'.stderr')).write_bytes(r.stderr)
   observed=json.loads(r.stdout) if r.returncode==0 else {};rows.append({'id':name,'command':command,'exit':r.returncode,'passed':r.returncode==0 and observed.get('full') is full})

@@ -1,4 +1,4 @@
-module github.com/lazysnail1024/zed-argocd
+module github.com/lazysnail1024/argocd-lsp
 
 go 1.27.3
 

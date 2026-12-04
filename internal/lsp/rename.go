@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
-	"github.com/lazysnail1024/zed-argocd/internal/analysis"
+	"github.com/lazysnail1024/argocd-lsp/internal/analysis"
 )
 
 type renameParams struct {

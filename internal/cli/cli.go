@@ -7,9 +7,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/lazysnail1024/zed-argocd/internal/analysis"
-	"github.com/lazysnail1024/zed-argocd/internal/lsp"
-	"github.com/lazysnail1024/zed-argocd/internal/workspace"
+	"github.com/lazysnail1024/argocd-lsp/internal/analysis"
+	"github.com/lazysnail1024/argocd-lsp/internal/lsp"
+	"github.com/lazysnail1024/argocd-lsp/internal/workspace"
 	"io"
 	"os"
 	"os/signal"
@@ -18,8 +18,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lazysnail1024/zed-argocd/internal/assets"
-	"github.com/lazysnail1024/zed-argocd/internal/buildinfo"
+	"github.com/lazysnail1024/argocd-lsp/internal/assets"
+	"github.com/lazysnail1024/argocd-lsp/internal/buildinfo"
 )
 
 type ConfigError struct {

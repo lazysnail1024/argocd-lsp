@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lazysnail1024/zed-argocd/internal/assets"
+	"github.com/lazysnail1024/argocd-lsp/internal/assets"
 	schema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 

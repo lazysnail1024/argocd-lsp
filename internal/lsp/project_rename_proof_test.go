@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argocd/internal/workspace"
+	"github.com/lazysnail1024/argocd-lsp/internal/workspace"
 )
 
 // Real index transitions exercise the proof between notification acceptance

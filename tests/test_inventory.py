@@ -12,11 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def inventory():
-    python = set(ROOT.glob('tests/**/*.py')) | set(ROOT.glob('editors/zed/tests/**/*.py'))
+    python = set(ROOT.glob('tests/**/*.py'))
     go = set(ROOT.glob('internal/**/*_test.go'))
-    rust = {path for path in (ROOT / 'editors/zed').rglob('*.rs')
-            if 'target' not in path.parts and '#[test]' in path.read_text(encoding='utf-8')}
-    return {path.relative_to(ROOT).as_posix() for path in python | go | rust}
+    return {path.relative_to(ROOT).as_posix() for path in python | go}
 
 
 def verify(plan):
@@ -39,9 +37,6 @@ def verify(plan):
                     family=path.stem.removeprefix('ablate_').replace('_','-')
                     if 'from legacy_mutations import main' not in path.read_text() or repr(family) not in (ROOT / via).read_text():
                         raise ValueError('Alias does not delegate to a live mutation family: ' + name)
-                elif boundary == 'rust':
-                    if 'cargo test --locked' not in (ROOT / via).read_text():
-                        raise ValueError('Rust tests are not executed by their workflow')
                 elif boundary == 'manual-observation':
                     if not via.strip():
                         raise ValueError('Manual observations need an explicit coverage boundary')

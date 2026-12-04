@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argocd/internal/workspace"
+	"github.com/lazysnail1024/argocd-lsp/internal/workspace"
 )
 
 func TestDocumentLaneFileBudgetAndReuse(t *testing.T) {

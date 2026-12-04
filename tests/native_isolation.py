@@ -39,18 +39,18 @@ def main():
             source = Path(temporary)/'source'
             source.mkdir()
             names = subprocess.check_output(['git','ls-files','--cached','--others','--exclude-standard','-z'],cwd=ROOT).decode().split('\0')
-            removed=[]
+            editor_files = []
             for name in sorted(set(names)-{''}):
                 path=ROOT/name
                 if not path.exists():continue
-                if name.startswith('editors/') or name.startswith('.github/workflows/zed'):
-                    removed.append(name)
+                if name.startswith('editors/') or name.startswith('.github/workflows/zed') or name in ('Cargo.toml', 'extension.toml'):
+                    editor_files.append(name)
                     continue
                 if path.is_symlink() or not path.is_file():
                     raise ValueError('Source must be a regular file: '+name)
                 dest=source/name;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(path,dest)
-            if not removed or (source/'editors').exists() or (source/'Cargo.toml').exists():
-                raise ValueError('Isolation fixture did not remove the adapter')
+            if editor_files or (source/'editors').exists() or (source/'Cargo.toml').exists() or (source/'extension.toml').exists():
+                raise ValueError('Native repository must not contain editor adapter files: ' + repr(editor_files))
             env=os.environ|{'GIT_AUTHOR_NAME':'Native isolation fixture','GIT_AUTHOR_EMAIL':'fixture@example.invalid',
                             'GIT_COMMITTER_NAME':'Native isolation fixture','GIT_COMMITTER_EMAIL':'fixture@example.invalid'}
             run('git-init',['git','init'],source,env)
@@ -85,7 +85,7 @@ def main():
                     'noEditorInArchive':not any('/extension/' in name or '/editors/' in name or '/Cargo.' in name for name in members),
                     'hasExecutable':any(name.endswith('/'+binary_name) for name in members),
                     'hasOriginalLicenses':any('/licenses/go/LICENSE' in name for name in members)}
-            report.update(sourceCommit=commit, removedEditorFiles=len(removed), binarySha256=hashlib.sha256(raw.read_bytes()).hexdigest(),
+            report.update(sourceCommit=commit, removedEditorFiles=len(editor_files), binarySha256=hashlib.sha256(raw.read_bytes()).hexdigest(),
                           archiveSha256=hashlib.sha256(archive.read_bytes()).hexdigest(),checks=checks,passed=all(checks.values()))
     except Exception as error:
         report['error']=repr(error)

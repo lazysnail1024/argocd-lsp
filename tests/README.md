@@ -26,8 +26,7 @@ The inventory describes wiring; it does not replace execution evidence.
 | Rendering and process boundaries | `render_profiles_e2e.py`, `render_profile_guards_e2e.py`, `render_cache_e2e.py`, `renderer_input_e2e.py`, `render_acquisition_e2e.py`, `bounded_process_e2e.py`, `helm_e2e.py`, `readiness_render_e2e.py`, `output_failure_e2e.py`, `bounded_accounting_e2e.py` | Real Helm 3.19.0 and Helm 4.3.1 with pinned archive SHA-256; separate controlled renderers for invalid input, blocked acquisition, descendant cleanup and output failures. Ordered named-profile outputs, configuration migration, source/root/config/values lifetime fences, real descendant cancellation, negotiated output display, verified cache ownership, rendered paths/ranges and completed work are checked independently. |
 | Performance and retention | Existing native performance consumers plus [resource.yml](../.github/workflows/resource.yml) and `resource_ci.py` | Work-count/incremental regressions remain in native Linux CI. The additional resource lanes enforce cgroup memory, no swap, four allowed CPUs and CPU quota, then check the original precise case sets and thresholds. See below. |
 | Go owner contracts | `go test` for `internal/assets`, `internal/analysis`, `internal/cli`; `-race -count=1` for `internal/lsp` and `internal/workspace` | Schema compile constraints, derived AppSet budgets, summary identity, CLI behavior, real index state transitions, rename proofs and document budgets. These supplement executable consumers where ownership/synchronization cannot be directly observed through the protocol. |
-| Zed adapter and package | Cargo tests plus `adapter_e2e.py`, `package_e2e.py`, `ablate_identity.py`, `ablate_distribution.py` in [zed.yml](../.github/workflows/zed.yml) | Rust distribution selection and runtime identity, compiled WASM and packaged assets, exact pin isolation, valid alternate-version packages, and named runtime rejection of single corruptions. The adapter builds without the native repository contents. |
-| Editor content and installation | `editors/zed/tests/snippets_e2e.py`; `install_e2e.py` in [zed-install.yml](../.github/workflows/zed-install.yml) | All three shipped snippets execute through the current native checker. Installation tests download real published release assets on their configured hosts. The installer workflow is path-triggered for installer changes; package/WASM validation runs in adapter CI. Neither boundary claims GUI interaction with Zed. |
+| Zed adapter, snippets and installation | Maintained independently in [`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd) | Rust distribution selection and runtime identity, compiled WASM and packaged assets, shipped snippet verification against the pinned native server, and installer E2E run in the standalone extension repository's CI. Neither boundary claims GUI interaction with Zed. |
 | CI evidence and controls | `native_ci_process_e2e.py`, `ci_evidence_e2e.py`, `ci_evidence_cas_e2e.py`, `ci_shards_e2e.py`, `resource_gate_e2e.py`, `test_inventory.py` | Cleanup, typed archive/export and verified fallback, source/tool/step/job mismatch and missing evidence. Synthetic reports test validators only; native and resource jobs must independently execute the real workload. |
 
 Every test file, including helpers, aliases and consumers invoked by another
@@ -309,11 +308,9 @@ reply/worker-release observations. See [measurement definitions](../docs/perform
 Repeated semantics alone do not prove a cache hit; existing incremental work-count
 and cancellation consumers remain required.
 
-Published file-install acceptance validates successful upstream identity, current
-adapter source/version/native pin, downloaded asset IDs and digests, then retains
-upgrade/rollback and fault controls. It is not real Zed host evidence. To replay:
-`python editors/zed/tests/install_e2e.py --source-commit <published-source-sha>
---report artifacts/zed-installer`.
+Published and candidate Zed adapter file-install acceptance live in
+[`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd)
+(`tests/install_e2e.py`). They are not real Zed host evidence.
 
 For CI timing, save complete paginated Actions jobs JSON per run/attempt and use
 `python tools/ci_trends.py --jobs <jobs.json> --output artifacts/trends.json`.

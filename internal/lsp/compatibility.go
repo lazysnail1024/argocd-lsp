@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argocd/internal/analysis"
-	"github.com/lazysnail1024/zed-argocd/internal/workspace"
-	"github.com/lazysnail1024/zed-argocd/internal/worktrace"
+	"github.com/lazysnail1024/argocd-lsp/internal/analysis"
+	"github.com/lazysnail1024/argocd-lsp/internal/workspace"
+	"github.com/lazysnail1024/argocd-lsp/internal/worktrace"
 )
 
 const compatibilityMethod = "argocd/compatibility"

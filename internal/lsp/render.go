@@ -12,8 +12,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lazysnail1024/zed-argocd/internal/analysis"
-	"github.com/lazysnail1024/zed-argocd/internal/workspace"
+	"github.com/lazysnail1024/argocd-lsp/internal/analysis"
+	"github.com/lazysnail1024/argocd-lsp/internal/workspace"
 )
 
 const renderCommand = "argocd.renderCheck"

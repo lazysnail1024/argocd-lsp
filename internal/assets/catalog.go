@@ -148,7 +148,7 @@ func SingleSourceRefs(version string) bool {
 // complete, content-addressed catalog rather than suggesting one release was chosen.
 func SchemaSource(version, kind string) string {
 	if version == "auto" {
-		return "https://github.com/lazysnail1024/zed-argocd/blob/main/compat/catalog.lock.json"
+		return "https://github.com/lazysnail1024/argocd-lsp/blob/main/compat/catalog.lock.json"
 	}
 	name := map[string]string{"Application": "application", "AppProject": "appproject", "ApplicationSet": "applicationset"}[kind]
 	if name == "" {

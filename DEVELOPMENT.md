@@ -121,31 +121,17 @@ synthetic query fixtures remain separate verification boundaries.
 
 ## Zed adapter
 
-Adapter code, Rust configuration and packaging live in `editors/zed`.
-Use its [rust-toolchain.toml](editors/zed/rust-toolchain.toml):
-
-```sh
-cd editors/zed
-cargo test --locked
-cargo build --locked --release --target wasm32-wasip2
-```
-
-Select this directory in Zed's **Install Dev Extension** action. Its
-`native-server-version` chooses the native download independently of the adapter
-version. `zed.yml` verifies the adapter without native source files. Ordinary
-users install the precompiled ZIP and need neither Go nor Rust.
-
-The file installer, Rust host-interface tests, WASM/package tests and a real Zed
-session prove different boundaries. For GUI verification, use the current
-[host acceptance procedure](editors/zed/tests/HOST_ACCEPTANCE.md) and retain
-loaded adapter/native identities with the observations.
+The Rust/WASM Zed adapter, extension manifest, snippets, installers, and
+extension CI live in the separate
+[`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd)
+repository. Its `native-server-version` pins a published release from
+`lazysnail1024/argocd-lsp`.
 
 ## Release maintenance
 
 Root `VERSION` and `docs/native-release-notes.md` control the native release.
-The adapter uses `editors/zed/extension.toml`, matching Cargo metadata and
-`editors/zed/release-notes.md`. Keep the local package version in `Cargo.lock`
-consistent. Validate a clean native source identity with:
+The Zed adapter is released independently from `lazysnail1024/zed-argocd`.
+Validate a clean native source identity with:
 
 ```sh
 python3 tools/release.py version --source-commit "$(git rev-parse HEAD)"

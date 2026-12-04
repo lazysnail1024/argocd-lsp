@@ -8,7 +8,7 @@ import (
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
-	"github.com/lazysnail1024/zed-argocd/internal/assets"
+	"github.com/lazysnail1024/argocd-lsp/internal/assets"
 )
 
 func TestCompiledFieldQueriesKeepPreservedUnknownRegions(t *testing.T) {

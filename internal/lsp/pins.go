@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"github.com/lazysnail1024/k8s-crd-toolkit/edit"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argocd/internal/analysis"
-	"github.com/lazysnail1024/zed-argocd/internal/workspace"
+	"github.com/lazysnail1024/argocd-lsp/internal/analysis"
+	"github.com/lazysnail1024/argocd-lsp/internal/workspace"
 	"path/filepath"
 )
 

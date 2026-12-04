@@ -3,7 +3,7 @@
 import argparse,gzip,hashlib,io,json,os,pathlib,re,shutil,stat,subprocess,sys,tarfile,tempfile,zipfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 PLATFORMS={'linux/amd64','linux/arm64','darwin/amd64','darwin/arm64','windows/amd64'}
-MODULE='github.com/lazysnail1024/zed-argocd'
+MODULE='github.com/lazysnail1024/argocd-lsp'
 def digest(data):return hashlib.sha256(data).hexdigest()
 def content(path,limit=128*1024*1024):
  if path.is_symlink() or not path.is_file() or path.stat().st_size>limit:raise ValueError('Expected bounded regular file: '+str(path))

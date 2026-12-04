@@ -3,8 +3,8 @@ package analysis
 import (
 	"context"
 	"fmt"
-	"github.com/lazysnail1024/zed-argocd/internal/assets"
-	"github.com/lazysnail1024/zed-argocd/internal/worktrace"
+	"github.com/lazysnail1024/argocd-lsp/internal/assets"
+	"github.com/lazysnail1024/argocd-lsp/internal/worktrace"
 	"io"
 	"net/url"
 	"path"
