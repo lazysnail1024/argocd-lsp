@@ -9,12 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/lazysnail1024/k8s-crd-toolkit/index"
-	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"github.com/lazysnail1024/argocd-lsp/internal/analysis"
 	"github.com/lazysnail1024/argocd-lsp/internal/buildinfo"
 	"github.com/lazysnail1024/argocd-lsp/internal/workspace"
 	"github.com/lazysnail1024/argocd-lsp/internal/worktrace"
+	"github.com/lazysnail1024/k8s-crd-toolkit/index"
+	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"io"
 	"os"
 	"path/filepath"
@@ -131,9 +131,28 @@ type completed struct {
 	err             error
 }
 
+// Options configures an LSP session without mutating process-wide environment state.
+type Options struct {
+	Renderer    Renderer
+	SchemaCache *analysis.SchemaCache
+	Trace       bool
+}
+
 func Run(in io.Reader, out, errOut io.Writer, renderers ...Renderer) int {
+	var renderer Renderer
+	if len(renderers) > 0 {
+		renderer = renderers[0]
+	}
+	return RunWithOptions(in, out, errOut, Options{
+		Renderer: renderer,
+		Trace:    os.Getenv("ARGOCD_LS_TRACE") == "1",
+	})
+}
+
+func RunWithOptions(in io.Reader, out, errOut io.Writer, opts Options) int {
+	traceEnabled := opts.Trace || os.Getenv("ARGOCD_LS_TRACE") == "1"
 	var traceWriter io.Writer
-	if os.Getenv("ARGOCD_LS_TRACE") == "1" {
+	if traceEnabled {
 		writer := &worktrace.Writer{Out: errOut}
 		defer writer.Close()
 		errOut = writer
@@ -147,10 +166,7 @@ func Run(in io.Reader, out, errOut io.Writer, renderers ...Renderer) int {
 		workSequence++
 		return worktrace.New(ctx, traceWriter, workSequence, origin, method, id, received)
 	}
-	var renderer Renderer
-	if len(renderers) > 0 {
-		renderer = renderers[0]
-	}
+	renderer := opts.Renderer
 	rendered := make(chan renderResponse, 1)
 	renderBusy := false
 	messages := make(chan incoming)
@@ -187,7 +203,7 @@ func Run(in io.Reader, out, errOut io.Writer, renderers ...Renderer) int {
 		}
 	}()
 	buffers := map[string]buffer{}
-	workspaceState := newWorkspaceIndex()
+	workspaceState := newWorkspaceIndexWithOptions(opts.SchemaCache, traceEnabled)
 	compatibility := new(analysis.CompatibilityAnalyzer)
 	compatibility.SetSchemaCache(workspaceState.schemas)
 	defer workspaceState.close()
@@ -503,7 +519,7 @@ func Run(in io.Reader, out, errOut io.Writer, renderers ...Renderer) int {
 					debounce.Reset(time.Millisecond)
 					ready = debounce.C
 				}
-				if os.Getenv("ARGOCD_LS_TRACE") == "1" {
+				if traceEnabled {
 					trace, _ := json.Marshal(result.stats)
 					fmt.Fprintln(errOut, "argocd-analysis-discarded", string(trace))
 				}
@@ -511,7 +527,7 @@ func Run(in io.Reader, out, errOut io.Writer, renderers ...Renderer) int {
 			}
 			result.work.Publish("accepted")
 			if result.documentOnly {
-				if os.Getenv("ARGOCD_LS_TRACE") == "1" {
+				if traceEnabled {
 					trace, _ := json.Marshal(result.stats)
 					fmt.Fprintln(errOut, "argocd-document-analysis", string(trace))
 				}
@@ -542,7 +558,7 @@ func Run(in io.Reader, out, errOut io.Writer, renderers ...Renderer) int {
 			}
 			result.editGeneration = editGeneration
 			latest = result
-			if os.Getenv("ARGOCD_LS_TRACE") == "1" {
+			if traceEnabled {
 				trace, _ := json.Marshal(result.stats)
 				fmt.Fprintln(errOut, "argocd-analysis", string(trace))
 			}
@@ -1131,7 +1147,7 @@ func Run(in io.Reader, out, errOut io.Writer, renderers ...Renderer) int {
 					if m.Method == compatibilityMethod {
 						var err error
 						var compatibilityTrace io.Writer
-						if os.Getenv("ARGOCD_LS_TRACE") == "1" {
+						if traceEnabled {
 							compatibilityTrace = &trace
 						}
 						answer, input, err = explainCompatibility(ctx, compatibility, m, localInput, copied, queryRoots, selected, compatibilityTrace)
@@ -1174,7 +1190,7 @@ func Run(in io.Reader, out, errOut io.Writer, renderers ...Renderer) int {
 									code = -32801
 								}
 							}
-							if os.Getenv("ARGOCD_LS_TRACE") == "1" {
+							if traceEnabled {
 								fmt.Fprintf(&trace, "argocd-workspace-symbols complete=%t\n", complete)
 							}
 						}
@@ -1192,7 +1208,7 @@ func Run(in io.Reader, out, errOut io.Writer, renderers ...Renderer) int {
 						answer = []any{}
 					} else if m.Method == "textDocument/codeAction" || m.Method == "codeAction/resolve" {
 						input = workspaceState.query(ctx, m, input, localInput, copied, queryRoots, selected, current)
-						if os.Getenv("ARGOCD_LS_TRACE") == "1" {
+						if traceEnabled {
 							for i := range input.scopes {
 								input.scopes[i].options.Trace = &trace
 							}
@@ -1232,7 +1248,9 @@ func Run(in io.Reader, out, errOut io.Writer, renderers ...Renderer) int {
 								proof.localize(queryURI(m))
 							}
 						}
-						traceReadRequest(&trace, m, fresh, proof)
+						if traceEnabled {
+							traceReadRequest(&trace, m, fresh, proof)
+						}
 					}
 					if m.Method == "textDocument/codeAction" && canCandidates && candidateActionAllowed(m) && code == 0 {
 						read, err := workspaceState.referenceCandidates(ctx, m, copied, queryRoots, selected, queryDisk)
@@ -2023,9 +2041,6 @@ type readProof struct {
 }
 
 func traceReadRequest(out io.Writer, m message, input completed, proof *readProof) {
-	if os.Getenv("ARGOCD_LS_TRACE") != "1" {
-		return
-	}
 	if proof == nil {
 		return
 	}

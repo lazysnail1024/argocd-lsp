@@ -12,10 +12,9 @@ It does not track PR progress, temporary audit results or CI run status.
 - **Correction:** Independent document analysis, prioritized resumable discovery,
   compact facts and bounded foreground workers. Partial discovery remains visible
   and cannot establish missing-reference or edit safety.
-- **Regression:** [mixed_parent_index_e2e.py](../tests/mixed_parent_index_e2e.py),
-  [persistent_workspace_e2e.py](../tests/persistent_workspace_e2e.py),
-  [incremental_equivalence_e2e.py](../tests/incremental_equivalence_e2e.py) and
-  [bounded_lsp_e2e.py](../tests/bounded_lsp_e2e.py).
+- **Regression:** [lsp_lifecycle_workspace_test.go](../tests/e2e/lsp_lifecycle_workspace_test.go),
+  [render_process_packaging_test.go](../tests/e2e/render_process_packaging_test.go), and
+  [incremental_test.go](../internal/lsp/incremental_test.go).
 
 ## Stale work must not restore superseded state
 
@@ -26,10 +25,8 @@ It does not track PR progress, temporary audit results or CI run status.
 - **Correction:** Document/read tickets, fact revisions, configuration events,
   scope generations and delivery proofs fence results. Queue completion releases
   a reservation without authorizing publication.
-- **Regression:** [publication_delivery_e2e.py](../tests/publication_delivery_e2e.py),
-  [query_delivery_e2e.py](../tests/query_delivery_e2e.py),
-  [reconciliation_e2e.py](../tests/reconciliation_e2e.py) and
-  [shared_lifecycle_mutations.py](../tests/shared_lifecycle_mutations.py).
+- **Regression:** [lsp_lifecycle_workspace_test.go](../tests/e2e/lsp_lifecycle_workspace_test.go) and
+  [incremental_test.go](../internal/lsp/incremental_test.go).
 
 ## Partial-state tests must establish the intended batch boundary
 
@@ -56,9 +53,7 @@ It does not track PR progress, temporary audit results or CI run status.
 - **Correction:** Unconfigured navigation returns namespace-labelled candidates.
   Authority requires an explicit control-plane namespace; project rename also
   requires a complete closed scope and versioned affected buffers.
-- **Regression:** [navigation_defaults_e2e.py](../tests/navigation_defaults_e2e.py),
-  [navigation_editing_guards_e2e.py](../tests/navigation_editing_guards_e2e.py) and
-  [project_rename_e2e.py](../tests/project_rename_e2e.py).
+- **Regression:** [lsp_navigation_editing_test.go](../tests/e2e/lsp_navigation_editing_test.go).
 
 ## Effective YAML values need exact editable origins
 
@@ -69,10 +64,8 @@ It does not track PR progress, temporary audit results or CI run status.
 - **Correction:** Preserve origin classes, restrict edits to eligible exact spans,
   simulate changes and revalidate client versions. Static Helm-source navigation
   offers no semantic edits.
-- **Regression:** [alias_provenance_edges_e2e.py](../tests/alias_provenance_edges_e2e.py),
-  [projection_repair_e2e.py](../tests/projection_repair_e2e.py),
-  [helm_source_e2e.py](../tests/helm_source_e2e.py) and
-  [shared_schemaquery_e2e.py](../tests/shared_schemaquery_e2e.py).
+- **Regression:** [schema_projection_test.go](../tests/e2e/schema_projection_test.go) and
+  [catalog_domain_test.go](../tests/e2e/catalog_domain_test.go).
 
 ## Renderer checks need actual tools and process boundaries
 
@@ -82,10 +75,7 @@ It does not track PR progress, temporary audit results or CI run status.
   compatibility, descendants and generated paths.
 - **Correction:** Explicit rendering, saved-buffer checks, bounded acquisition and
   process/output handling, plus checksum-pinned Helm 3 and 4 consumers.
-- **Regression:** [render_defaults_e2e.py](../tests/render_defaults_e2e.py),
-  [render_scope_e2e.py](../tests/render_scope_e2e.py),
-  [bounded_process_e2e.py](../tests/bounded_process_e2e.py) and
-  [ablate_config_helm.py](../tests/ablate_config_helm.py).
+- **Regression:** [render_process_packaging_test.go](../tests/e2e/render_process_packaging_test.go).
 
 ## Failure and green summaries need independent evidence
 
@@ -96,10 +86,7 @@ It does not track PR progress, temporary audit results or CI run status.
 - **Correction:** Passing controls precede named faults. Gates check exact cases,
   assertions, raw observations, hashes and normal completion. Reused ordinary
   binaries are bound to the same workflow run and attempt by build receipts.
-- **Regression:** [legacy_mutations.py](../tests/legacy_mutations.py),
-  [acceptance_evidence_e2e.py](../tests/acceptance_evidence_e2e.py),
-  [observation_evidence_e2e.py](../tests/observation_evidence_e2e.py) and
-  [build_receipt_e2e.py](../tests/build_receipt_e2e.py).
+- **Regression:** [tools/devtool](../tools/devtool/) and [render_process_packaging_test.go](../tests/e2e/render_process_packaging_test.go).
 
 ## Packaging and file activation do not prove editor behavior
 
@@ -111,6 +98,6 @@ It does not track PR progress, temporary audit results or CI run status.
   activation and separate host evidence. Source pins, contract snapshots and
   native-parser provenance advance together.
 - **Regression:** [adapter tests](https://github.com/lazysnail1024/zed-argocd/blob/main/tests/distribution.rs),
-  [install_e2e.py](https://github.com/lazysnail1024/zed-argocd/blob/main/tests/install_e2e.py),
-  [native_package_e2e.py](../tests/native_package_e2e.py) and the
+  [test_install.rs](https://github.com/lazysnail1024/zed-argocd/blob/main/examples/xtask/test_install.rs),
+  [render_process_packaging_test.go](../tests/e2e/render_process_packaging_test.go) and the
   [real Zed procedure](https://github.com/lazysnail1024/zed-argocd/blob/main/tests/HOST_ACCEPTANCE.md).

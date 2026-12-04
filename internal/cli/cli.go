@@ -45,7 +45,16 @@ type Report struct {
 	ElapsedMilliseconds int64                 `json:"elapsedMilliseconds"`
 }
 
+// Options configures CLI execution for in-process callers.
+type Options struct {
+	SchemaCache *analysis.SchemaCache
+}
+
 func Run(args []string, out, errOut io.Writer) int {
+	return RunWithOptions(args, out, errOut, Options{})
+}
+
+func RunWithOptions(args []string, out, errOut io.Writer, opts Options) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		if _, err := fmt.Fprintf(out, "argocd-ls (%s)\nCommands:\n  version [--json]\n  explain-config [--root DIR] [--scope NAME] [--target-version VERSION]\n  check [--root DIR] [--scope NAME] [--file PATH] [--target-version VERSION] [--format json|human] [--warnings-as-errors]\n  explain-compatibility --file PATH [--root DIR] [--target-version VERSION]\n  render-check [--root DIR] [--file PATH] [--profile NAME] [--values PATH ...]\n  render-cache [--remove DIRECTORY]\n  serve --stdio\n\nOffline local schema and domain analysis; no cluster connection or official Argo CD lint.\n", buildinfo.BuildMode); err != nil {
 			fmt.Fprintln(errOut, err)
@@ -82,7 +91,7 @@ func Run(args []string, out, errOut io.Writer) int {
 	case "render-check":
 		return renderCheck(args[1:], out, errOut)
 	case "check":
-		return check(args[1:], out, errOut)
+		return checkWithOptions(args[1:], out, errOut, opts)
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 		fs.SetOutput(errOut)
@@ -118,6 +127,10 @@ func Run(args []string, out, errOut io.Writer) int {
 }
 
 func check(args []string, out, errOut io.Writer) int {
+	return checkWithOptions(args, out, errOut, Options{})
+}
+
+func checkWithOptions(args []string, out, errOut io.Writer, opts Options) int {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	format := fs.String("format", "human", "json or human")
@@ -133,15 +146,19 @@ func check(args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "format must be json or human")
 		return 2
 	}
-	report, exit := checkReport(*root, *scope, *file, *target, *warningsAsErrors)
+	report, exit := checkReportContextWithOptions(context.Background(), *root, *scope, *file, *target, *warningsAsErrors, opts)
 	return writeReport(report, *format, out, errOut, exit)
 }
 
 func checkReport(root, scope, file, target string, warningsAsErrors bool) (Report, int) {
-	return checkReportContext(context.Background(), root, scope, file, target, warningsAsErrors)
+	return checkReportContextWithOptions(context.Background(), root, scope, file, target, warningsAsErrors, Options{})
 }
 
 func checkReportContext(parent context.Context, root, scope, file, target string, warningsAsErrors bool) (Report, int) {
+	return checkReportContextWithOptions(parent, root, scope, file, target, warningsAsErrors, Options{})
+}
+
+func checkReportContextWithOptions(parent context.Context, root, scope, file, target string, warningsAsErrors bool, opts Options) (Report, int) {
 	start := time.Now()
 	catalogHash := assets.CatalogHash()
 	r := Report{ReportSchemaVersion: 1, Product: buildinfo.Product, ToolVersion: buildinfo.ServerVersion, CatalogHash: &catalogHash, InputSource: "filesystem", ValidationScope: "local-editing-contract", NotEvaluated: []string{"controller-admission-and-runtime", "source-hydration", "helm-value-file-expansion", "template-function-availability", "templatePatch-effects", "controller-generators", "complex-project-policy", "CEL"}, Targets: []workspace.Target{}, Diagnostics: []analysis.Diagnostic{}, ConfigurationErrors: []ConfigError{}}
@@ -162,6 +179,9 @@ func checkReportContext(parent context.Context, root, scope, file, target string
 		scopeCounts := map[string][2]int{}
 		outputs := map[string]bool{}
 		analyzer := new(analysis.Analyzer)
+		if opts.SchemaCache != nil {
+			analyzer.SetSchemaCache(opts.SchemaCache)
+		}
 		if len(input.Skipped) > 0 {
 			r.NotEvaluated = append(r.NotEvaluated, "unrendered-helm-templates")
 		}

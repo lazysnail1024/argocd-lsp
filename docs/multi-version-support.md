@@ -30,7 +30,7 @@ ApplicationSet coverage includes pinned standalone addon references in Argo CD 2
 | [schemas](../schemas/) | Collected and normalized inputs stored by content identity |
 | [internal/assets/catalog.json](../internal/assets/catalog.json) | Runtime catalog embedded in the executable |
 | [internal/assets/schemas](../internal/assets/schemas/) | Exact-target and automatic-compatibility schemas |
-| [tools/collect_catalog.py](../tools/collect_catalog.py) and [tools/normalize_schemas.py](../tools/normalize_schemas.py) | Collection, schema generation, report acceptance and readiness generation |
+| [tools/devtool](../tools/devtool/) | Schema normalization, compatibility metadata verification, build, legal packaging, and release staging |
 
 These files are required build and verification inputs.
 
@@ -108,7 +108,7 @@ candidate lists. The sampled sole-source ref introduction is 3.5.0. No removal o
 earlier-line backport is demonstrated by these samples; that is not an exhaustive
 absence claim. Source function and caller hashes remain separate from CRD hashes.
 
-Run `python3 tools/compatibility_metadata.py --check` to verify exact retained
+Run `go run -mod=vendor ./tools/devtool compat-metadata --check` to verify exact retained
 source/Git blob bytes, function and caller hashes, historical-manifest linkage,
 reviewed model pin identities and reproducible branch/profile metadata. Its JSON
 report shows semantic-source changes separately from Schema changes, even when
@@ -127,19 +127,13 @@ Coverage means collected CRDs, editor schema queries and implemented local stati
 
 ## Updating the catalog
 
-Use the Go/C toolchain specified by the repository and Python with PyYAML. From the repository root, set an explicit UTC collection cutoff. To reproduce the current snapshot:
+Use the Go/C toolchain specified by the repository. From the repository root, to normalize schemas, verify compatibility metadata, and run multi-version acceptance:
 
 ```sh
-catalog_cutoff=2026-11-05T23:59:59Z
-python3 tools/collect_catalog.py --cutoff "$catalog_cutoff"
-python3 tools/normalize_schemas.py
-python3 tools/compatibility_metadata.py --check
-go test -mod=vendor ./internal/assets ./internal/analysis
-go build -mod=vendor -o build/argocd-ls ./cmd/argocd-ls
-python3 tests/multi_version_e2e.py build/argocd-ls artifacts/catalog-bootstrap --bootstrap
-python3 tools/normalize_schemas.py --accept-report artifacts/catalog-bootstrap/report.json
-go build -mod=vendor -o build/argocd-ls ./cmd/argocd-ls
-python3 tests/multi_version_e2e.py build/argocd-ls artifacts/catalog-final
+go run -mod=vendor ./tools/devtool normalize-schemas
+go run -mod=vendor ./tools/devtool compat-metadata --check
+go test -mod=vendor -count=1 ./internal/assets ./internal/analysis
+ARGOCD_E2E_REPORT=artifacts/catalog-final/report.json go test -mod=vendor -v -count=1 -run 'TestCatalogProvenanceIntegrity|TestMultiVersionCatalogAndAuto|TestAnalysisStatusAndCompatibility' ./tests/e2e/...
 ```
 
 Use fresh output directories for each verification. Collection clears readiness. Only a passing bootstrap report covering every exact tag with matching digests can restore it. Rebuild afterward, then verify the complete public report and configuration-free LSP behavior. Schema changes invalidate earlier verification markers.
@@ -151,11 +145,8 @@ equality. The existing historical manifest and exact schema bytes stay immutable
 
 | Verification entry | Scope |
 | --- | --- |
-| [multi_version_e2e.py](../tests/multi_version_e2e.py) | Every exact tag, inventory, automatic mode and LSP; Linux CI uses the complete catalog |
-| The same entry with `--representatives` | Other native platforms select representatives by distinct schema bundle, retaining inventory, automatic mode and LSP checks |
-| [multi_version_test.go](../internal/analysis/multi_version_test.go) | Automatic queries for declared fields |
-| [appset_overrides_e2e.py](../tests/appset_overrides_e2e.py) with `--all-targets` | Groups eligible targets by exact ApplicationSet schema hash and complete local-rule set; runs deep scenarios once per group and automatic mode separately; records every covered version |
-| [ablate_multi_version.py](../tests/ablate_multi_version.py) | Compiles controlled variants that remove historical branches, object boundaries, shared definitions or query branch selection |
-| [compatibility_e2e.py](../tests/compatibility_e2e.py) and [ablate_compatibility_intersection.py](../tests/ablate_compatibility_intersection.py) | Whole-resource CLI/LSP candidates, actual empty intersection, dynamic coverage, source maintenance, frozen ordinary-check reports and a compiled removal of the intersection |
+| [catalog_domain_test.go](../tests/e2e/catalog_domain_test.go) | Offline inventory integrity, every exact tag (representatives in `-short`), automatic mode, domain matrix, and LSP transitions |
+| [multi_version_test.go](../internal/analysis/multi_version_test.go) | Automatic queries for declared fields across all source schemas |
+| [lsp_navigation_editing_test.go](../tests/e2e/lsp_navigation_editing_test.go) | Whole-resource CLI/LSP compatibility candidates, empty intersection, frozen ordinary-check oracle, and `devtool compat-metadata --check` |
 
-Grouped deep ApplicationSet scenarios and the full-tag compatibility matrix establish different boundaries. See the commands in [native_ci.py](../tests/native_ci.py) and [native.yml](../.github/workflows/native.yml), with the complete execution policy in [test contracts](../tests/README.md).
+See the commands in [native.yml](../.github/workflows/native.yml) and the complete execution policy in [test contracts](../tests/README.md).

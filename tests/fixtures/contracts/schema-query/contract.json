@@ -46,7 +46,7 @@
     "await updated diagnostics"
   ],
   "lane": "native consumers on all five platforms",
-  "entrypoint": "tests/schema_queries_e2e.py",
+  "entrypoint": "tests/e2e/schema_projection_test.go",
   "strictDiagnosticsCaseIds": [
     "blank-mapping",
     "empty-mapping"
