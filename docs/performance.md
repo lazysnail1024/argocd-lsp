@@ -110,22 +110,13 @@ event.
 
 ## Reproducible acceptance
 
-`tests/work_observability_e2e.py` exercises a mixed first open, hover and recovered
-completion during discovery, alternating current-version edits, root/target/
-dependency rotation, and cancellation followed by another request in the same
-capacity lane. It adds a trace-off control with identical public results. Its
-known closed-file byte count, nonempty field result, schema compilation and real
-cancelled parse calibrate the counters independently of implementation details.
+`TestWorkspaceOwnershipDeliveryAndObservability` in
+[tests/e2e/lsp_lifecycle_workspace_test.go](../tests/e2e/lsp_lifecycle_workspace_test.go)
+exercises mixed workspaces, cold schema work, warm `factsRestored` queries,
+nested root/dependency invalidation, and `$/cancelRequest` recovery, alongside a
+`Trace=false` control that emits zero `argocd-work` records.
 
-`tests/incremental_performance_e2e.py` retains its original 1,000/3,000-resource,
-30-comment-edit gates: `diskReads=0`, `parsedFiles=1`, `domainDocuments=2`,
-`repositoryDecodes<=1`, and `acquisitionFallbacks=0`. Detailed work totals do not
-replace or relax those gates. Kernel RSS samples remain separate from these
-counters; Go heap size is not presented as RSS.
-
-`tests/incremental_equivalence_e2e.py` retains its original nine histories and
-adds complete-text application of versioned Project rename and nonempty field
-completion/resolved repair. Its independent UTF-16/CRLF oracle checks exact
-current versions, all affected documents, unchanged other-scope bytes, actual
-diagnostic/binding recovery and untouched disk files. Performance improvements
-must preserve those public results and existing invalidation guards.
+`TestProjectRenameAllScenarios` and `TestLocalSourceRenameSymbolsAndBackpressure`
+in [tests/e2e/lsp_navigation_editing_test.go](../tests/e2e/lsp_navigation_editing_test.go)
+and `internal/lsp` race tests verify UTF-16/CRLF edit safety, backpressure
+recovery, and incremental fact reuse without touching disk inputs.

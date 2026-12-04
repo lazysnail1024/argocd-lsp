@@ -13,12 +13,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lazysnail1024/k8s-crd-toolkit/index"
-	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	shared "github.com/lazysnail1024/k8s-crd-toolkit/workspace"
 	"github.com/lazysnail1024/argocd-lsp/internal/analysis"
 	"github.com/lazysnail1024/argocd-lsp/internal/workspace"
 	"github.com/lazysnail1024/argocd-lsp/internal/worktrace"
+	"github.com/lazysnail1024/k8s-crd-toolkit/index"
+	"github.com/lazysnail1024/k8s-crd-toolkit/source"
+	shared "github.com/lazysnail1024/k8s-crd-toolkit/workspace"
 )
 
 const (
@@ -98,16 +98,23 @@ type workspaceIndex struct {
 }
 
 func newWorkspaceIndex() *workspaceIndex {
+	return newWorkspaceIndexWithOptions(nil, os.Getenv("ARGOCD_LS_TRACE") == "1")
+}
+
+func newWorkspaceIndexWithOptions(sharedSchemas *analysis.SchemaCache, trace bool) *workspaceIndex {
 	documents, _ := shared.NewDocuments(shared.DocumentLimits{Entries: indexFileLimit, FileBytes: workspace.MaxFileText, OpenBytes: workspace.MaxRetainedText})
 	facts, _ := index.New(index.Limits{Files: indexFileLimit, Symbols: 500000, References: 1000000, Bytes: indexSummaryBytes})
 	// A removed in-flight job keeps its execution slot until Complete, while a
 	// replacement file may already be admitted within the unchanged file limit.
 	queue, _ := shared.NewWorkQueue(indexQueueLimit, indexFileLimit+1)
 	var queueStarted map[source.URI]time.Time
-	if os.Getenv("ARGOCD_LS_TRACE") == "1" {
+	if trace {
 		queueStarted = map[source.URI]time.Time{}
 	}
-	schemas := analysis.NewSchemaCache(analysis.DefaultSchemaCacheEntries)
+	schemas := sharedSchemas
+	if schemas == nil {
+		schemas = analysis.NewSchemaCache(analysis.DefaultSchemaCacheEntries)
+	}
 	idx := &workspaceIndex{queueStarted: queueStarted, documents: documents, facts: facts, queue: queue, roots: map[string]*indexedRoot{}, files: map[source.URI]*indexedFile{}, open: map[source.URI]buffer{}, schemas: schemas, configEvents: map[string]uint64{}}
 	idx.analyzer.SetSchemaCache(schemas)
 	return idx
