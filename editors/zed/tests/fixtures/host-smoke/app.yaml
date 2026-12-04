@@ -1,8 +1,0 @@
-apiVersion: argoproj.io/v1alpha1
-kind: Application
-metadata:
-  name: app
-spec:
-  project: missing
-  source: {repoURL: https://example.org/repo}
-  destination: {server: https://kubernetes.default.svc, namespace: default}

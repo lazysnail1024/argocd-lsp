@@ -2,10 +2,10 @@
 
 ## Two independent releases
 
-| Component | Tag | Download |
+| Component | Repository & Tag | Download |
 | --- | --- | --- |
-| Native LSP / CLI | `v0.0.1-alpha.7` | Platform executable and archive, source/build records, `SHA256SUMS` |
-| Zed adapter | `zed-v0.0.1-alpha.7` | `zed-argocd-0.0.1-alpha.7.zip`, adapter record, `SHA256SUMS` |
+| Native LSP / CLI | `lazysnail1024/argocd-lsp` (`v0.0.1-alpha.7`) | Platform executable and archive, source/build records, `SHA256SUMS` |
+| Zed adapter | `lazysnail1024/zed-argocd` (`v<version>`) | `zed-argocd-<version>.zip`, adapter record, `SHA256SUMS` |
 
 Both are GitHub **prereleases** before the first `0.0.1`. The adapter uses its
 explicit `native-server-version` pin and direct release URL; it never relies on
@@ -25,8 +25,9 @@ published binary. Check `argocd-ls version --json` for the actual source identit
 ## Release automation
 
 Merging a change to root `VERSION` into `main` starts the native release workflow.
-Merging a change to `editors/zed/extension.toml` starts the independent Zed release
-workflow; its version must also match `editors/zed/Cargo.toml`. Each workflow runs
+The Zed adapter lives in its own repository
+([`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd)) with
+its own CI, release workflow, and `v<version>` tags. Each workflow runs
 its complete acceptance gate, then creates its version tag at the exact verified
 commit and publishes the checked artifacts. Matching version-tag pushes and
 manual runs on `main` or that exact tag are also supported. Existing tags are
@@ -50,8 +51,8 @@ root README. Close Zed first and restart it afterwards. Re-running the installer
 upgrades the adapter without touching Zed's downloaded native LSP cache.
 
 The installer selects Zed's documented `extensions/installed` directory for the
-current user, downloads the exact `zed-v<version>` release's ZIP and
-`SHA256SUMS`, verifies SHA-256, checks the ZIP's extension identity and stages
+current user, downloads the exact `v<version>` release's ZIP and
+`SHA256SUMS` from `lazysnail1024/zed-argocd`, verifies SHA-256, checks the ZIP's extension identity and stages
 the files beside the active directory before renaming. Reinstalling identical
 files does nothing. The previous version is retained once under
 `extensions/.alpha-installer/argocd-lsp.previous` (outside the
@@ -61,10 +62,10 @@ including an older backup when present.
 To undo the most recent install or upgrade, close Zed and use:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lazysnail1024/zed-argocd/main/editors/zed/install.sh | sh -s -- --rollback
+curl -fsSL https://raw.githubusercontent.com/lazysnail1024/zed-argocd/main/install.sh | sh -s -- --rollback
 ```
 
-On Windows, download `editors/zed/install.ps1` and run
+On Windows, download `install.ps1` from `lazysnail1024/zed-argocd` and run
 `powershell -ExecutionPolicy Bypass -File ./install.ps1 -Rollback` from its
 download directory. A second rollback swaps the two versions back.
 
@@ -88,7 +89,8 @@ layout. Preserve an older folder before replacement; remove this folder while
 Zed is closed to uninstall the manual alpha.
 
 The downloaded component is already compiled. A source developer can instead
-select `editors/zed` with Zed's **Install Dev Extension** command, which requires
+clone [`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd)
+and select its root with Zed's **Install Dev Extension** command, which requires
 Rust. The extension store is a separate distribution channel and has not been
 published by this release.
 

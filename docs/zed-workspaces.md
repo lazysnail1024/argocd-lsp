@@ -240,8 +240,8 @@ visible-root early return would leave lifecycle work unresolved.
 
 The CD adapter pins
 [`zed_extension_api` 0.7.0](https://docs.rs/zed_extension_api/0.7.0/zed_extension_api/trait.Extension.html)
-in [Cargo.lock](../editors/zed/Cargo.lock). Its current
-[implementation](../editors/zed/src/lib.rs) selects a command and returns workspace
+in [`zed-argocd` Cargo.lock](https://github.com/lazysnail1024/zed-argocd/blob/main/Cargo.lock). Its current
+[implementation](https://github.com/lazysnail1024/zed-argocd/blob/main/src/lib.rs) selects a command and returns workspace
 configuration; it does not implement a process-sharing policy. The inspected
 public trait and pinned
 [extension manifest](https://github.com/zed-industries/zed/blob/e8bc16acee5ae1937600d571d441c4b5d7b0d288/crates/extension/src/extension_manifest.rs#L250)

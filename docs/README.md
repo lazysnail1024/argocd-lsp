@@ -14,9 +14,9 @@ Installation and release instructions describe published artifacts. Development 
 | Native server and Zed adapter installation, release and rollback | [Distribution](distribution.md) |
 | Shared toolkit API for the pinned dependency | [Toolkit contract](../contracts/toolkit-design-6.md) |
 | Problems, causes, current corrections and regression coverage | [Lessons learned](lessons-learned.md) |
-| Observing loaded bytes and behavior in an actual Zed session | [Host acceptance](../editors/zed/tests/HOST_ACCEPTANCE.md) |
+| Observing loaded bytes and behavior in an actual Zed session | [Host acceptance in zed-argocd](https://github.com/lazysnail1024/zed-argocd/blob/main/tests/HOST_ACCEPTANCE.md) |
 
-[Native release notes](native-release-notes.md) and [Zed release notes](../editors/zed/release-notes.md) are inputs to their respective release workflows. Contracts, dependency locks, compatibility records, schemas, provenance and licenses under `contracts/`, `compat/`, `schemas/`, `internal/assets/` and `vendor/` are required build or verification inputs.
+[Native release notes](native-release-notes.md) are the input to the native release workflow; Zed adapter release notes live in [`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd/blob/main/release-notes.md). Contracts, dependency locks, compatibility records, schemas, provenance and licenses under `contracts/`, `compat/`, `schemas/`, `internal/assets/` and `vendor/` are required build or verification inputs.
 
 Documentation describes current behavior and maintenance procedures. Temporary
 plans, audit snapshots and run-by-run progress belong outside this documentation

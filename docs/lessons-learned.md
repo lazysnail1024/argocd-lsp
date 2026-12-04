@@ -110,7 +110,7 @@ It does not track PR progress, temporary audit results or CI run status.
 - **Correction:** Independent versions, checked native pins, transactional cache
   activation and separate host evidence. Source pins, contract snapshots and
   native-parser provenance advance together.
-- **Regression:** [adapter tests](../editors/zed/tests/distribution.rs),
-  [install_e2e.py](../editors/zed/tests/install_e2e.py),
+- **Regression:** [adapter tests](https://github.com/lazysnail1024/zed-argocd/blob/main/tests/distribution.rs),
+  [install_e2e.py](https://github.com/lazysnail1024/zed-argocd/blob/main/tests/install_e2e.py),
   [native_package_e2e.py](../tests/native_package_e2e.py) and the
-  [real Zed procedure](../editors/zed/tests/HOST_ACCEPTANCE.md).
+  [real Zed procedure](https://github.com/lazysnail1024/zed-argocd/blob/main/tests/HOST_ACCEPTANCE.md).

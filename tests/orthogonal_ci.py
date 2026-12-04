@@ -35,7 +35,6 @@ CASES = {
         ('domain-boundaries', 'tests/domain_matrix_e2e.py', ['{binary}', '--versions', '3.0.0', '3.4.12', '3.5.6', '--output', '{case}'], 'report.json', 180),
         ('domain-transitions', 'tests/domain_matrix_lsp_e2e.py', [], 'report.json', 180),
         ('scope-isolation', 'tests/audit_repair_e2e.py', ['cli'], 'cli-report.json', 60),
-        ('snippets', 'editors/zed/tests/snippets_e2e.py', ['{binary}', '{case}'], 'results.json', 60),
     ],
     'boundaries': [
         ('render-profiles-helm3', 'tests/render_profiles_e2e.py', ['{binary}', '{helm}', '{case}'], 'report.json', 180),

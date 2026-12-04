@@ -3,7 +3,6 @@
   "execution": {
     "orthogonal": {
       "tests/orthogonal_ci.py": [
-        "editors/zed/tests/snippets_e2e.py",
         "tests/ablate_audit_repair.py",
         "tests/ablate_config_helm.py",
         "tests/ablate_schema_boundaries.py",
@@ -80,15 +79,6 @@
         "tests/ci_plan_e2e.py",
         "tests/acceptance_evidence_e2e.py",
         "tests/observation_evidence_e2e.py"
-      ],
-      ".github/workflows/zed-install.yml": [
-        "editors/zed/tests/install_e2e.py"
-      ],
-      ".github/workflows/zed.yml": [
-        "editors/zed/tests/ablate_distribution.py",
-        "editors/zed/tests/ablate_identity.py",
-        "editors/zed/tests/adapter_e2e.py",
-        "editors/zed/tests/package_e2e.py"
       ],
       ".github/workflows/resource.yml": [
         "tests/resource_ci.py",
@@ -185,11 +175,6 @@
         "internal/lsp/incremental_test.go",
         "internal/lsp/project_rename_proof_test.go",
         "internal/lsp/symbols_test.go"
-      ]
-    },
-    "rust": {
-      ".github/workflows/zed.yml": [
-        "editors/zed/tests/distribution.rs"
       ]
     },
     "support": {

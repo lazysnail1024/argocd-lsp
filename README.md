@@ -14,20 +14,20 @@ Close Zed, then run one command:
 Linux / macOS:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lazysnail1024/zed-argocd/main/editors/zed/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/lazysnail1024/zed-argocd/main/install.sh | sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://raw.githubusercontent.com/lazysnail1024/zed-argocd/main/editors/zed/install.ps1 | iex
+irm https://raw.githubusercontent.com/lazysnail1024/zed-argocd/main/install.ps1 | iex
 ```
 
 Restart Zed and open a project containing Argo CD YAML. **Run the same command to
 upgrade.** The installer verifies the release ZIP against `SHA256SUMS`, preserves
 one previous installation for rollback, and leaves Zed's native-server cache alone.
-If you prefer to inspect a script before running it, download it from
-[`editors/zed/`](editors/zed/) first.
+The standalone Zed extension and its installer scripts live in
+[`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd).
 
 This precompiled package needs **no Rust or Go installation**. The native download
 supports Linux amd64/arm64, macOS amd64/arm64 and Windows amd64. This is a manual
@@ -87,7 +87,7 @@ semantics, configuration, scheduling and LSP delivery remain in this server.
 
 ## Standalone CLI / other editors
 
-Download your platform archive from the [LSP alpha release](https://github.com/lazysnail1024/zed-argocd/releases/tag/v0.0.1-alpha.7),
+Download your platform archive from the [LSP alpha release](https://github.com/lazysnail1024/argocd-lsp/releases/tag/v0.0.1-alpha.7),
 extract it, and run:
 
 ```sh

@@ -2,7 +2,7 @@ package analysis
 
 import (
 	"context"
-	"github.com/lazysnail1024/zed-argocd/internal/worktrace"
+	"github.com/lazysnail1024/argocd-lsp/internal/worktrace"
 	"strings"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"

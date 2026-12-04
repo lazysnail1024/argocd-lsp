@@ -22,7 +22,7 @@ cluster connection.
 | [lsp/status.go](../internal/lsp/status.go), [analysis/availability.go](../internal/analysis/availability.go) | Read-only current-buffer status projection, explicit explanation action and typed refusals selected by the actual guards. Reference completeness and edit authorization remain separate. |
 | [analysis/compatibility.go](../internal/analysis/compatibility.go), [lsp/compatibility.go](../internal/lsp/compatibility.go) | Explicit whole-resource compatibility explanations, immutable Schema reuse, release bitsets and current local-rule profiles; no retained document state or workspace-target inference. |
 | [internal/buildinfo](../internal/buildinfo/) | Product, version, source and contract identity. |
-| [editors/zed/src](../editors/zed/src/) | Zed settings/process integration, native selection, download/cache activation and identity verification. |
+| [`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd) | Standalone Zed extension repository: settings/process integration, native selection, download/cache activation and identity verification. |
 
 ## Shared toolkit boundary
 

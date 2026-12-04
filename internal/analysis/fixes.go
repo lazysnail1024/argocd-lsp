@@ -8,7 +8,7 @@ import (
 	"github.com/lazysnail1024/k8s-crd-toolkit/schemaquery"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
-	"github.com/lazysnail1024/zed-argocd/internal/worktrace"
+	"github.com/lazysnail1024/argocd-lsp/internal/worktrace"
 	"sort"
 	"strings"
 )

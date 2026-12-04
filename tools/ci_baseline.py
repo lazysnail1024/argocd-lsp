@@ -44,7 +44,7 @@ def main():
                 contracts[name] = constants
             if name == 'tests/inventory.json':
                 contracts[name] = json.loads(content)
-    report = {'schemaVersion': 1, 'repository': 'lazysnail1024/zed-argocd', 'sourceCommit': commit,
+    report = {'schemaVersion': 1, 'repository': 'lazysnail1024/argocd-lsp', 'sourceCommit': commit,
               'sourceTree': subprocess.check_output(['git', 'rev-parse', commit + '^{tree}'], cwd=ROOT, text=True).strip(),
               'contracts': contracts, 'inputSHA256': inputs,
               'coldBuildObligation': 'Every native lane starts with empty GOCACHE and GOMODCACHE; ordinary producers retain this obligation.',
