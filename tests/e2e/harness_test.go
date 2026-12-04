@@ -620,7 +620,11 @@ func (c *lspClient) RequestSettled(method string, params any) map[string]any {
 	for {
 		resp := c.Request(method, params)
 		errObj, _ := resp["error"].(map[string]any)
-		if errObj == nil || intFromAny(errObj["code"]) != -32801 || time.Now().After(deadline) {
+		if errObj == nil || time.Now().After(deadline) {
+			return resp
+		}
+		code := intFromAny(errObj["code"])
+		if code != -32801 && code != -32803 {
 			return resp
 		}
 		time.Sleep(20 * time.Millisecond)

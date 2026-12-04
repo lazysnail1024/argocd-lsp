@@ -444,6 +444,20 @@ func TestWorkspaceOwnershipDeliveryAndObservability(t *testing.T) {
 			"range":        map[string]any{"start": map[string]any{"line": 5, "character": 2}, "end": map[string]any{"line": 5, "character": 15}},
 			"context":      map[string]any{"diagnostics": []any{}},
 		}, 700)
+		started700 := false
+		startDeadline := time.Now().Add(1 * time.Second)
+		for time.Now().Before(startDeadline) {
+			for _, r := range cOn.WorkRecords() {
+				if jsonIDEquals(r["requestId"], 700) && r["event"] == "started" {
+					started700 = true
+					break
+				}
+			}
+			if started700 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		cOn.Notify("$/cancelRequest", map[string]any{"id": 700})
 		cancelResp, err := cOn.Wait(func(m map[string]any) bool { return jsonIDEquals(m["id"], 700) }, 5*time.Second)
 		if err != nil {
@@ -452,6 +466,25 @@ func TestWorkspaceOwnershipDeliveryAndObservability(t *testing.T) {
 		// Either cancelled (-32800) or already completed cleanly before cancel arrived; follow-up query must succeed.
 		if errObj, ok := cancelResp["error"].(map[string]any); ok && intFromAny(errObj["code"]) != -32800 {
 			t.Fatalf("unexpected cancel error: %v", errObj)
+		}
+		if started700 {
+			relDeadline := time.Now().Add(5 * time.Second)
+			released := false
+			for time.Now().Before(relDeadline) {
+				for _, r := range cOn.WorkRecords() {
+					if jsonIDEquals(r["requestId"], 700) && (r["event"] == "completed" || r["event"] == "worker-released") {
+						released = true
+						break
+					}
+				}
+				if released {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !released {
+				t.Fatalf("cancelled request 700 did not release worker slot within 5s")
+			}
 		}
 		compatResp := cOn.RequestSettled("argocd/compatibility", map[string]any{
 			"textDocument": map[string]any{"uri": fileURI(appPath)},
