@@ -10,12 +10,13 @@ evidence requirements.
 
 Use the Go version in [go.mod](go.mod) and a C compiler. CI pins host compiler
 versions in [.github/workflows/native.yml](.github/workflows/native.yml). Go
-dependencies and parser sources are vendored; the native build does not require
-Python, Rust, Zed, or a sibling toolkit checkout.
+dependencies are resolved from the verified module cache (`go.mod`/`go.sum`);
+the native build does not require Python, Rust, Zed, or a sibling toolkit checkout.
 
 ```sh
-go build -mod=vendor -o build/argocd-ls ./cmd/argocd-ls
-go vet -mod=vendor ./cmd/... ./internal/... ./tools/... ./tests/...
+go mod download && go mod verify
+go build -mod=readonly -o build/argocd-ls ./cmd/argocd-ls
+go vet -mod=readonly ./cmd/... ./internal/... ./tools/... ./tests/...
 ./build/argocd-ls version --json
 ./build/argocd-ls check --root /path/to/yaml --format json
 ```
@@ -33,23 +34,23 @@ Run internal package checks and the pure-Go hybrid E2E suite from the repository
 root:
 
 ```sh
-go test -mod=vendor -count=1 ./internal/assets ./internal/analysis ./internal/cli ./tools/...
-go test -mod=vendor -race -count=1 ./internal/lsp ./internal/workspace
-go run -mod=vendor ./tools/devtool compat-metadata --check
-ARGOCD_E2E_REPORT=artifacts/e2e/report.json go test -mod=vendor -v -count=1 ./tests/e2e/...
+go test -mod=readonly -count=1 ./internal/assets ./internal/analysis ./internal/cli ./tools/...
+go test -mod=readonly -race -count=1 ./internal/lsp ./internal/workspace
+go run -mod=readonly ./tools/devtool compat-metadata --check
+ARGOCD_E2E_REPORT=artifacts/e2e/report.json go test -mod=readonly -v -count=1 ./tests/e2e/...
 ```
 
 To include real Helm 3/4 rendering and native build/package/release staging E2E:
 
 ```sh
-go run -mod=vendor ./tools/devtool install-helm --major 3 --output artifacts/helm3
-go run -mod=vendor ./tools/devtool install-helm --major 4 --output artifacts/helm4
+go run -mod=readonly ./tools/devtool install-helm --major 3 --output artifacts/helm3
+go run -mod=readonly ./tools/devtool install-helm --major 4 --output artifacts/helm4
 ARGOCD_TEST_HELM3="$PWD/artifacts/helm3/helm" \
 ARGOCD_TEST_HELM4="$PWD/artifacts/helm4/helm" \
 ARGOCD_TEST_HELM_REQUIRED=1 \
 ARGOCD_TEST_PACKAGING=1 \
 ARGOCD_E2E_REPORT="$PWD/artifacts/e2e/report.json" \
-  go test -mod=vendor -v -count=1 -timeout 15m ./tests/e2e/...
+  go test -mod=readonly -v -count=1 -timeout 15m ./tests/e2e/...
 ```
 
 Fixtures under `tests/fixtures/contracts/schema-query` and `tests/*-cases.json`
@@ -59,37 +60,36 @@ are reviewed independent expectations; CI never rewrites them.
 
 [contracts/toolkit.lock.json](contracts/toolkit.lock.json) records the exact
 toolkit release and source commit; [go.mod](go.mod) pins its immutable module
-version (`v0.0.1-alpha.2`). The vendored packages are `source`, `yamlview`,
+version (`v0.0.1-alpha.2`). The adopted packages are `source`, `yamlview`,
 `yamlvalue`, `schemaquery`, `edit`, `index`, and `workspace`. This pin does not
 follow toolkit `main`.
 
 [contracts/toolkit-design-6.md](contracts/toolkit-design-6.md) is the
 byte-identical API contract for that pin. Its hashes, implementation identity,
-and source inventory are checked through `toolkit.lock.json`,
-`toolkit-snapshot.json`, and `vendor-toolkit-sources.json`. Preserve it when
-editing prose documentation; it is a build input.
+and source inventory are checked through `toolkit.lock.json` and
+`toolkit-snapshot.json`. Preserve it when editing prose documentation; it is a
+build input.
 
 Treat an upgrade as six separate gates:
 
 1. Compare the candidate contract with the adopted snapshot and describe the
    consumer benefit and changed cancellation, ownership, budget, or edit behavior.
 2. Pin the toolkit implementation to a full source SHA and immutable module
-   version. Preserve the previous consumer SHA and its locks/vendor so the old
+   version. Preserve the previous consumer SHA and its locks so the old
    combination remains rebuildable.
 3. Validate that library against fixed downstream source SHAs, recording any
    temporary module substitution. This proves compatibility with those inputs;
    it does not mean a consumer has adopted the library.
 4. In the consumer candidate, update the Go dependency, byte-identical contract,
    lock, source snapshot, and provenance together. With `GOWORK=off` and no local
-   `replace`, run `go mod vendor`, then `go run -mod=vendor ./tools/devtool vendor-c`
-   to restore native parser sources and check them against the snapshot. Include
-   `go.sum`, vendor content, and license/provenance records in the same adoption
-   change. Derive the runtime source digest, file inventory, and contract digest
-   from the fixed provider snapshot. For the consumer's `zipSHA256`, run
+   `replace`, run `go mod tidy && go mod verify`. Include `go.sum` and
+   license/provenance records in the same adoption change. Derive the runtime
+   source digest, file inventory, and contract digest from the fixed provider
+   snapshot. For the consumer's `zipSHA256`, run
    `GOWORK=off go mod download -json <module>@<immutable-version>` and hash the
    exact file named by its `Zip` field with `sha256sum`.
 5. From an independent checkout, build and run the actual product CLI/LSP with
-   `GOWORK=off` and `-mod=vendor`. Run the Go owner and E2E suites and retain
+   `GOWORK=off` and `-mod=readonly`. Run the Go owner and E2E suites and retain
    input/binary identities, commands, and `report.json`.
 6. Record consumer adoption only when its source records the verified pin.
    Validate the selected native/adapter package on actual hosts and release them
@@ -124,7 +124,7 @@ The Zed adapter is released independently from `lazysnail1024/zed-argocd`.
 Validate a clean native source identity with:
 
 ```sh
-go run -mod=vendor ./tools/devtool release-version --source-commit "$(git rev-parse HEAD)"
+go run -mod=readonly ./tools/devtool release-version --source-commit "$(git rev-parse HEAD)"
 ```
 
 Merging a changed `VERSION` file starts the release workflow. Matching tags and

@@ -108,7 +108,7 @@ candidate lists. The sampled sole-source ref introduction is 3.5.0. No removal o
 earlier-line backport is demonstrated by these samples; that is not an exhaustive
 absence claim. Source function and caller hashes remain separate from CRD hashes.
 
-Run `go run -mod=vendor ./tools/devtool compat-metadata --check` to verify exact retained
+Run `go run -mod=readonly ./tools/devtool compat-metadata --check` to verify exact retained
 source/Git blob bytes, function and caller hashes, historical-manifest linkage,
 reviewed model pin identities and reproducible branch/profile metadata. Its JSON
 report shows semantic-source changes separately from Schema changes, even when
@@ -130,10 +130,10 @@ Coverage means collected CRDs, editor schema queries and implemented local stati
 Use the Go/C toolchain specified by the repository. From the repository root, to normalize schemas, verify compatibility metadata, and run multi-version acceptance:
 
 ```sh
-go run -mod=vendor ./tools/devtool normalize-schemas
-go run -mod=vendor ./tools/devtool compat-metadata --check
-go test -mod=vendor -count=1 ./internal/assets ./internal/analysis
-ARGOCD_E2E_REPORT=artifacts/catalog-final/report.json go test -mod=vendor -v -count=1 -run 'TestCatalogProvenanceIntegrity|TestMultiVersionCatalogAndAuto|TestAnalysisStatusAndCompatibility' ./tests/e2e/...
+go run -mod=readonly ./tools/devtool normalize-schemas
+go run -mod=readonly ./tools/devtool compat-metadata --check
+go test -mod=readonly -count=1 ./internal/assets ./internal/analysis
+ARGOCD_E2E_REPORT=artifacts/catalog-final/report.json go test -mod=readonly -v -count=1 -run 'TestCatalogProvenanceIntegrity|TestMultiVersionCatalogAndAuto|TestAnalysisStatusAndCompatibility' ./tests/e2e/...
 ```
 
 Use fresh output directories for each verification. Collection clears readiness. Only a passing bootstrap report covering every exact tag with matching digests can restore it. Rebuild afterward, then verify the complete public report and configuration-free LSP behavior. Schema changes invalidate earlier verification markers.

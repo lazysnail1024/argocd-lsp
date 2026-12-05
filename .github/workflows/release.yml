@@ -35,13 +35,15 @@ jobs:
           go-version-file: go.mod
           check-latest: false
           cache: true
+      - name: Download and verify Go modules
+        run: go mod download && go mod verify
       - name: Resolve the exact clean LSP version and release tag
         id: version
         env:
           RELEASE_REF: ${{ github.ref }}
           RELEASE_COMMIT: ${{ github.sha }}
         run: |
-          resolved=$(go run -mod=vendor ./tools/devtool release-version --source-commit "$RELEASE_COMMIT")
+          resolved=$(go run -mod=readonly ./tools/devtool release-version --source-commit "$RELEASE_COMMIT")
           tag="v${resolved#version=}"
           case "$RELEASE_REF" in
             refs/heads/main|"refs/tags/$tag") ;;
@@ -78,6 +80,8 @@ jobs:
           go-version-file: go.mod
           check-latest: false
           cache: true
+      - name: Download and verify Go modules
+        run: go mod download && go mod verify
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: argocd-release-*-${{ github.run_id }}-${{ github.run_attempt }}
@@ -86,7 +90,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
           RELEASE_COMMIT: ${{ github.sha }}
-        run: go run -mod=vendor ./tools/devtool release-collect --inputs artifacts/release-inputs --output artifacts/release --version "$RELEASE_VERSION" --source-commit "$RELEASE_COMMIT"
+        run: go run -mod=readonly ./tools/devtool release-collect --inputs artifacts/release-inputs --output artifacts/release --version "$RELEASE_VERSION" --source-commit "$RELEASE_COMMIT"
       - name: Create the exact tag and publish an immutable native release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -96,7 +100,7 @@ jobs:
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
         run: |
-          go run -mod=vendor ./tools/devtool release-verify-tag --commit "$RELEASE_COMMIT" --tag "$RELEASE_TAG"
+          go run -mod=readonly ./tools/devtool release-verify-tag --commit "$RELEASE_COMMIT" --tag "$RELEASE_TAG"
           flags=()
           if [[ "$RELEASE_VERSION" == *-* ]]; then flags+=(--prerelease --latest=false); fi
           gh release create "$RELEASE_TAG" artifacts/release/* --verify-tag --target "$RELEASE_COMMIT" --draft "${flags[@]}" --title "Argo CD LSP $RELEASE_VERSION" --notes-file docs/native-release-notes.md
