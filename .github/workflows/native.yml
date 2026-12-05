@@ -39,12 +39,14 @@ jobs:
           go-version-file: go.mod
           check-latest: false
           cache: true
+      - name: Download and verify Go modules
+        run: go mod download && go mod verify
       - name: Validate the independent LSP VERSION and clean source
         id: version
         env:
           REQUESTED_VERSION: ${{ inputs.release_version }}
           SOURCE_COMMIT: ${{ github.sha }}
-        run: go run -mod=vendor ./tools/devtool release-version --source-commit "$SOURCE_COMMIT" --requested-version "$REQUESTED_VERSION" >> "$GITHUB_OUTPUT"
+        run: go run -mod=readonly ./tools/devtool release-version --source-commit "$SOURCE_COMMIT" --requested-version "$REQUESTED_VERSION" >> "$GITHUB_OUTPUT"
 
   linux-full:
     name: Native linux/amd64 full acceptance
@@ -75,26 +77,28 @@ jobs:
           cache-dependency-path: |
             go.mod
             go.sum
-            vendor/**/*
             artifacts/cache/compiler.txt
+      - name: Download and verify Go modules
+        shell: bash
+        run: go mod download && go mod verify
       - name: Install checksum-pinned real Helm 3 and Helm 4
         shell: bash
         run: |
-          go run -mod=vendor ./tools/devtool install-helm --major 3 --output artifacts/helm3
-          go run -mod=vendor ./tools/devtool install-helm --major 4 --output artifacts/helm4
+          go run -mod=readonly ./tools/devtool install-helm --major 3 --output artifacts/helm3
+          go run -mod=readonly ./tools/devtool install-helm --major 4 --output artifacts/helm4
       - name: Build isolated release binary and provenance manifest
         shell: bash
-        run: go run -mod=vendor ./tools/devtool native-build --output artifacts/native-build --platform linux/amd64 --mode release --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}"
+        run: go run -mod=readonly ./tools/devtool native-build --output artifacts/native-build --platform linux/amd64 --mode release --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}"
       - name: Stage verified linux/amd64 release assets
         shell: bash
-        run: go run -mod=vendor ./tools/devtool release-stage --manifest artifacts/native-build/manifest.json --output artifacts/release-assets --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}"
+        run: go run -mod=readonly ./tools/devtool release-stage --manifest artifacts/native-build/manifest.json --output artifacts/release-assets --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}"
       - name: Verify Go vet, compatibility metadata, and internal package contracts
         shell: bash
         run: |
-          go vet -mod=vendor ./cmd/... ./internal/... ./tools/... ./tests/...
-          go run -mod=vendor ./tools/devtool compat-metadata --check
-          go test -mod=vendor -count=1 ./internal/assets ./internal/analysis ./internal/cli ./tools/...
-          go test -mod=vendor -race -count=1 ./internal/lsp ./internal/workspace
+          go vet -mod=readonly ./cmd/... ./internal/... ./tools/... ./tests/...
+          go run -mod=readonly ./tools/devtool compat-metadata --check
+          go test -mod=readonly -count=1 ./internal/assets ./internal/analysis ./internal/cli ./tools/...
+          go test -mod=readonly -race -count=1 ./internal/lsp ./internal/workspace
       - name: Execute full Go hybrid E2E suite (catalog, LSP, Helm 3/4, processes, packaging)
         shell: bash
         env:
@@ -104,7 +108,7 @@ jobs:
           ARGOCD_TEST_HELM_REQUIRED: '1'
           ARGOCD_TEST_PACKAGING: '1'
           ARGOCD_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/linux-amd64-report.json
-        run: go test -mod=vendor -v -count=1 -timeout 15m ./tests/e2e/...
+        run: go test -mod=readonly -v -count=1 -timeout 15m ./tests/e2e/...
       - name: Retain linux/amd64 release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -175,21 +179,23 @@ jobs:
           cache-dependency-path: |
             go.mod
             go.sum
-            vendor/**/*
             artifacts/cache/compiler.txt
+      - name: Download and verify Go modules
+        shell: bash
+        run: go mod download && go mod verify
       - name: Build isolated release binary and provenance manifest
         shell: bash
-        run: go run -mod=vendor ./tools/devtool native-build --output artifacts/native-build --platform "${{ matrix.host.platform }}" --mode release --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}"
+        run: go run -mod=readonly ./tools/devtool native-build --output artifacts/native-build --platform "${{ matrix.host.platform }}" --mode release --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}"
       - name: Stage verified release assets
         shell: bash
-        run: go run -mod=vendor ./tools/devtool release-stage --manifest artifacts/native-build/manifest.json --output artifacts/release-assets --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}"
+        run: go run -mod=readonly ./tools/devtool release-stage --manifest artifacts/native-build/manifest.json --output artifacts/release-assets --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}"
       - name: Execute native cross-platform Go E2E suite
         shell: bash
         env:
           ARGOCD_E2E_BINARY: ${{ github.workspace }}/artifacts/native-build/${{ matrix.host.binary }}
           ARGOCD_TEST_PACKAGING: '1'
           ARGOCD_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/${{ matrix.host.bundle }}-report.json
-        run: go test -mod=vendor -short -count=1 -timeout 15m ./tests/e2e/...
+        run: go test -mod=readonly -short -count=1 -timeout 15m ./tests/e2e/...
       - name: Retain per-platform release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -237,6 +243,9 @@ jobs:
           go-version-file: go.mod
           check-latest: false
           cache: true
+      - name: Download and verify Go modules
+        shell: bash
+        run: go mod download && go mod verify
       - name: Download native assets from this exact workflow run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -249,10 +258,10 @@ jobs:
           path: artifacts/candidate-inputs/e2e
       - name: Verify all five platform E2E reports match staged release binaries
         shell: bash
-        run: go run -mod=vendor ./tools/devtool verify-reports --inputs artifacts/candidate-inputs/e2e --assets artifacts/candidate-inputs/native
+        run: go run -mod=readonly ./tools/devtool verify-reports --inputs artifacts/candidate-inputs/e2e --assets artifacts/candidate-inputs/native
       - name: Verify all native platforms, original licenses, source identity and checksums
         shell: bash
-        run: go run -mod=vendor ./tools/devtool release-collect --inputs artifacts/candidate-inputs/native --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}" --output artifacts/native-distribution
+        run: go run -mod=readonly ./tools/devtool release-collect --inputs artifacts/candidate-inputs/native --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}" --output artifacts/native-distribution
       - name: Retain the complete verified native distribution
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
