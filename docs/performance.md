@@ -111,12 +111,12 @@ event.
 ## Reproducible acceptance
 
 `TestWorkspaceOwnershipDeliveryAndObservability` in
-[tests/e2e/lsp_lifecycle_workspace_test.go](../tests/e2e/lsp_lifecycle_workspace_test.go)
+[tests/e2e/e2e_test.go](../tests/e2e/e2e_test.go)
 exercises mixed workspaces, cold schema work, warm `factsRestored` queries,
 nested root/dependency invalidation, and `$/cancelRequest` recovery, alongside a
 `Trace=false` control that emits zero `argocd-work` records.
 
 `TestProjectRenameAllScenarios` and `TestLocalSourceRenameSymbolsAndBackpressure`
-in [tests/e2e/lsp_navigation_editing_test.go](../tests/e2e/lsp_navigation_editing_test.go)
+in [tests/e2e/e2e_test.go](../tests/e2e/e2e_test.go)
 and `internal/lsp` race tests verify UTF-16/CRLF edit safety, backpressure
 recovery, and incremental fact reuse without touching disk inputs.

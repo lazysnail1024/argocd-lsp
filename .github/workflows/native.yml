@@ -92,10 +92,11 @@ jobs:
       - name: Stage verified linux/amd64 release assets
         shell: bash
         run: go run -mod=readonly ./tools/devtool release-stage --manifest artifacts/native-build/manifest.json --output artifacts/release-assets --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}"
-      - name: Verify Go vet, compatibility metadata, and internal package contracts
+      - name: Verify Go vet, repo hygiene, compatibility metadata, and internal package contracts
         shell: bash
         run: |
           go vet -mod=readonly ./cmd/... ./internal/... ./tools/... ./tests/...
+          go run -mod=readonly ./tools/devtool lint-repo
           go run -mod=readonly ./tools/devtool compat-metadata --check
           go test -mod=readonly -count=1 ./internal/assets ./internal/analysis ./internal/cli ./tools/...
           go test -mod=readonly -race -count=1 ./internal/lsp ./internal/workspace

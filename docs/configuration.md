@@ -126,8 +126,7 @@ With an explicit namespace, a missing local project is informational under `open
 and an error under `closed`; duplicate candidates remain ambiguous. Incomplete
 discovery cannot prove absence. Cross-file AppProject rename additionally needs
 a complete closed scope, unique exact bindings, accepted client versions for all
-affected open files and successful edit simulation. See
-[architecture](architecture.md#queries-and-edits) for freshness checks.
+affected open files and successful edit simulation.
 
 ## Zed and other LSP clients
 
@@ -243,7 +242,7 @@ JSON retains `analysisComplete`, per-target completeness, `configurationErrors`,
 diagnostics and `notEvaluated`. Check completeness and exit code together. Static
 validation does not run controllers, admission, source hydration or dynamic
 generators. Input and analysis budgets are fixed
-[implementation limits](architecture.md#workspace-state-and-budgets), not settings
+implementation limits, not settings
 for suppressing failures. Explicit Helm rendering is described in the
 [README](../README.md#helm-sources-and-explicit-rendering).
 

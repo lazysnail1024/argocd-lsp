@@ -42,7 +42,7 @@ For example, older `ksonnet` fields and newer `syncPolicy.automated.enabled` fie
 
 Automatic schemas enforce additional-field boundaries on structured objects. An older branch cannot silently accept invalid values within a newer field it does not recognize. Upstream preserve-unknown objects and open maps retain their extension behavior. Fields unknown to every branch produce a `SCHEMA_UNKNOWN_FIELD` warning. Exact-target upstream schemas are not rewritten by these automatic-mode rules.
 
-Completion and hover select complete version branches using existing field names, excluding the field currently being edited. Missing required fields and ordinary value errors do not block repair suggestions. If existing names match no complete branch, queries fall back to the coverage declarations to support repair; validation still reports incompatibility. Queries and validation share compiled schemas. See [schema queries](../internal/analysis/schema_queries.go).
+Completion and hover select complete version branches using existing field names, excluding the field currently being edited. Missing required fields and ordinary value errors do not block repair suggestions. If existing names match no complete branch, queries fall back to the coverage declarations to support repair; validation still reports incompatibility. Queries and validation share compiled schemas. See [internal/analysis](../internal/analysis/analysis.go).
 
 Generated schemas share repeated structures through local `$defs`. The runtime prepares schemas by resource kind and deduplicates traversal; it does not compile 370 separate schemas at startup or fetch schemas when opening a file. The identity response exposes `defaultTargetVersion: "auto"` and `supportedVersions: {min, max, majors, releaseCount}`. Automatic targets have no pin action; explicit scope targets retain verified pin actions.
 
@@ -145,8 +145,7 @@ equality. The existing historical manifest and exact schema bytes stay immutable
 
 | Verification entry | Scope |
 | --- | --- |
-| [catalog_domain_test.go](../tests/e2e/catalog_domain_test.go) | Offline inventory integrity, every exact tag (representatives in `-short`), automatic mode, domain matrix, and LSP transitions |
-| [multi_version_test.go](../internal/analysis/multi_version_test.go) | Automatic queries for declared fields across all source schemas |
-| [lsp_navigation_editing_test.go](../tests/e2e/lsp_navigation_editing_test.go) | Whole-resource CLI/LSP compatibility candidates, empty intersection, frozen ordinary-check oracle, and `devtool compat-metadata --check` |
+| [tests/e2e/e2e_test.go](../tests/e2e/e2e_test.go) | Offline inventory integrity, every exact tag (representatives in `-short`), automatic mode, domain matrix, whole-resource compatibility candidates, and LSP transitions |
+| [internal/analysis](../internal/analysis/) | Automatic queries for declared fields across all source schemas and domain checks |
 
-See the commands in [native.yml](../.github/workflows/native.yml) and the complete execution policy in [test contracts](../tests/README.md).
+See the commands in [native.yml](../.github/workflows/native.yml) and [DEVELOPMENT.md](../DEVELOPMENT.md).

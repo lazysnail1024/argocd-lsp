@@ -82,7 +82,6 @@ above does not automatically acquire changes merged into the source repository.
 The toolkit source dependency supplies text snapshots, YAML values and origins,
 schema queries, bounded indexing and workspace primitives. Argo CD resource
 semantics, configuration, scheduling and LSP delivery remain in this server.
-[Module architecture and dependency ownership](docs/architecture.md) ·
 [Shared toolkit API contract](contracts/toolkit-design-6.md).
 
 ## Standalone CLI / other editors
@@ -185,5 +184,4 @@ outputs remain user-owned. Rendered diagnostic locations refer to generated YAML
 Analysis is local: it does not access a cluster, execute controllers or render Helm
 implicitly. The alpha includes automated CLI/LSP and package checks; real Zed GUI
 acceptance is recorded separately. [Documentation](docs/README.md) ·
-[Development](DEVELOPMENT.md) · [Test contracts](tests/README.md) ·
-[Lessons learned](docs/lessons-learned.md) · [MIT license](LICENSE)
+[Development](DEVELOPMENT.md) · [MIT license](LICENSE)
