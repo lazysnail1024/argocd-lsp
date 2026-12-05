@@ -77,7 +77,7 @@ func runCaught(fn func()) (err error)           { defer wt.Catch(&err); fn(); re
 func sortedKeys[V any](m map[string]V) []string { return slices.Sorted(maps.Keys(m)) }
 func strField(m M, k string) string             { s, _ := m[k].(string); return s }
 func main() {
-	cmds := map[string]func([]string) error{"native-build": cmdNativeBuild, "native-package": cmdNativePackage, "release-version": cmdReleaseVersion, "release-stage": cmdReleaseStage, "release-collect": cmdReleaseCollect, "release-verify-tag": cmdReleaseVerifyTag, "verify-reports": cmdVerifyReports, "install-helm": cmdInstallHelm, "compat-metadata": cmdCompatMetadata, "normalize-schemas": cmdNormalizeSchemas}
+	cmds := map[string]func([]string) error{"native-build": cmdNativeBuild, "native-package": cmdNativePackage, "release-version": cmdReleaseVersion, "release-stage": cmdReleaseStage, "release-collect": cmdReleaseCollect, "release-verify-tag": cmdReleaseVerifyTag, "verify-reports": cmdVerifyReports, "install-helm": cmdInstallHelm, "compat-metadata": cmdCompatMetadata, "normalize-schemas": cmdNormalizeSchemas, "lint-repo": cmdLintRepo}
 	if len(os.Args) < 2 || slices.Contains([]string{"-h", "--help", "help"}, os.Args[1]) {
 		fmt.Fprintln(os.Stderr, "Usage: devtool <"+strings.Join(sortedKeys(cmds), "|")+"> [flags]")
 		wt.Call1(len(os.Args) < 2, os.Exit, 2)
