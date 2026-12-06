@@ -11,8 +11,11 @@ import (
 	"sync"
 
 	wt "github.com/lazysnail1024/argocd-lsp/internal/worktrace"
+	"github.com/lazysnail1024/k8s-crd-toolkit/schemacompile"
 	schema "github.com/santhosh-tekuri/jsonschema/v6"
 )
+
+const embeddedSchemaBaseURL = "urn:argocd:embedded-schema"
 
 //go:embed catalog.json
 var catalogBytes []byte
@@ -68,6 +71,12 @@ type (
 		AllCatalogSemanticsAudited bool     `json:"allCatalogSemanticsAudited"`
 		Statement                  string   `json:"statement"`
 	}
+	SupportedVersionsInfo struct {
+		Min          string `json:"min"`
+		Max          string `json:"max"`
+		Majors       []int  `json:"majors"`
+		ReleaseCount int    `json:"releaseCount"`
+	}
 	CompatibilityMetadata struct {
 		SchemaVersion          int
 		CatalogHash            string `json:"catalogSHA256"`
@@ -77,23 +86,20 @@ type (
 		Versions               []string
 		Kinds                  map[string]CompatibilityKind
 	}
-	noNetwork struct{}
 )
 
 var (
-	catalogOnce, catalogHashOnce, compatOnce sync.Once
-	decodedCatalog                           catalog
-	catalogByVersion                         map[string]*versionRecord
-	catalogAnySingleSourceRefs               bool
-	catalogError, compatError                error
-	cachedCatalogHash                        string
-	compatMetadata                           CompatibilityMetadata
-	bundleHashCache                          sync.Map
+	catalogOnce, catalogHashOnce, compatHashOnce, compatOnce sync.Once
+	decodedCatalog                                           catalog
+	catalogByVersion                                         map[string]*versionRecord
+	catalogAnySingleSourceRefs                               bool
+	catalogError, compatError                                error
+	cachedCatalogHash, cachedCompatHash                      string
+	compatMetadata                                           CompatibilityMetadata
+	bundleHashCache                                          sync.Map
+	schemaCompileCache                                       = schemacompile.NewCache()
 )
 
-func (noNetwork) Load(url string) (any, error) {
-	return nil, fmt.Errorf("external schema reference forbidden: %s", url)
-}
 func catalogData() (catalog, error) {
 	catalogOnce.Do(func() {
 		if catalogError = json.Unmarshal(catalogBytes, &decodedCatalog); catalogError == nil {
@@ -110,19 +116,35 @@ func CatalogHash() string {
 	catalogHashOnce.Do(func() { cachedCatalogHash = wt.SHA256Hex(catalogBytes) })
 	return cachedCatalogHash
 }
-func CompatibilityHash() string { return wt.SHA256Hex(compatibilityBytes) }
+func CompatibilityHash() string {
+	compatHashOnce.Do(func() { cachedCompatHash = wt.SHA256Hex(compatibilityBytes) })
+	return cachedCompatHash
+}
 func Known(v string) bool {
 	c, err := catalogData()
 	return err == nil && (v == "auto" && len(c.AutoSchemas) > 0 || catalogByVersion[v] != nil)
 }
 func schemaEntries(v string) []schemaEntry {
 	c, err := catalogData()
-	return wt.Pick(err != nil, nil, wt.Pick(v == "auto", c.AutoSchemas, wt.Pick(catalogByVersion[v] != nil, func() []schemaEntry { return catalogByVersion[v].Schemas }, func() []schemaEntry { return nil })()))
+	if err != nil {
+		return nil
+	}
+	if v == "auto" {
+		return c.AutoSchemas
+	}
+	if rec := catalogByVersion[v]; rec != nil {
+		return rec.Schemas
+	}
+	return nil
 }
 func findSchema(ver, api, kind string) (schemaEntry, bool) {
 	es := schemaEntries(ver)
-	i := slices.IndexFunc(es, func(e schemaEntry) bool { return e.APIVersion == api && e.Kind == kind })
-	return wt.Pick(i >= 0, func() schemaEntry { return es[i] }, func() schemaEntry { return schemaEntry{} })(), i >= 0
+	for i := range es {
+		if es[i].APIVersion == api && es[i].Kind == kind {
+			return es[i], true
+		}
+	}
+	return schemaEntry{}, false
 }
 func SchemaHash(ver, api, kind string) string { e, _ := findSchema(ver, api, kind); return e.Hash }
 func BundleHash(ver string) string {
@@ -146,15 +168,30 @@ func SchemaSource(ver, kind string) string {
 	if ver == "auto" {
 		return "https://github.com/lazysnail1024/argocd-lsp/blob/main/compat/catalog.lock.json"
 	}
-	name := map[string]string{"Application": "application", "AppProject": "appproject", "ApplicationSet": "applicationset"}[kind]
-	if _, err := catalogData(); name == "" || err != nil || catalogByVersion[ver] == nil {
+	var name string
+	switch kind {
+	case "Application":
+		name = "application"
+	case "AppProject":
+		name = "appproject"
+	case "ApplicationSet":
+		name = "applicationset"
+	default:
+		return ""
+	}
+	if _, err := catalogData(); err != nil {
 		return ""
 	}
 	rec := catalogByVersion[ver]
-	i := slices.IndexFunc(rec.Schemas, func(e schemaEntry) bool { return e.Kind == kind && e.SourceURL != "" })
-	return wt.Pick(i >= 0, func() string { return rec.Schemas[i].SourceURL }, func() string {
-		return "https://raw.githubusercontent.com/argoproj/argo-cd/" + rec.UpstreamCommit + "/manifests/crds/" + name + "-crd.yaml"
-	})()
+	if rec == nil {
+		return ""
+	}
+	for i := range rec.Schemas {
+		if rec.Schemas[i].Kind == kind && rec.Schemas[i].SourceURL != "" {
+			return rec.Schemas[i].SourceURL
+		}
+	}
+	return "https://raw.githubusercontent.com/argoproj/argo-cd/" + rec.UpstreamCommit + "/manifests/crds/" + name + "-crd.yaml"
 }
 func DefaultVersion() string {
 	c, err := catalogData()
@@ -164,31 +201,55 @@ func Verified(ver string) bool {
 	c, err := catalogData()
 	return err == nil && (ver == "auto" && c.Ready || catalogByVersion[ver] != nil && catalogByVersion[ver].Verified)
 }
-func SupportedVersions() map[string]any {
+func SupportedVersions() SupportedVersionsInfo {
 	if c, err := catalogData(); err == nil && len(c.Versions) > 0 {
-		return map[string]any{"min": c.Versions[0].Version, "max": c.LatestVersion, "majors": c.SupportedMajors, "releaseCount": len(c.Versions)}
+		return SupportedVersionsInfo{
+			Min:          c.Versions[0].Version,
+			Max:          c.LatestVersion,
+			Majors:       c.SupportedMajors,
+			ReleaseCount: len(c.Versions),
+		}
 	}
-	return map[string]any{"min": "", "max": "", "majors": []int(nil), "releaseCount": 0}
+	return SupportedVersionsInfo{}
 }
 func CompatibilityIndex() (*CompatibilityMetadata, error) {
 	compatOnce.Do(func() {
-		defer wt.Catch(&compatError)
-		wt.Chk(json.Unmarshal(compatibilityBytes, &compatMetadata))
-		m, c := &compatMetadata, wt.Must(catalogData())
-		wt.Reqf(m.SchemaVersion == 1 && m.CatalogHash == CatalogHash() && len(m.Versions) == len(c.Versions), "compatibility metadata does not match the embedded catalog")
+		if err := json.Unmarshal(compatibilityBytes, &compatMetadata); err != nil {
+			compatError = err
+			return
+		}
+		c, err := catalogData()
+		if err != nil {
+			compatError = err
+			return
+		}
+		m := &compatMetadata
+		if m.SchemaVersion != 1 || m.CatalogHash != CatalogHash() || len(m.Versions) != len(c.Versions) {
+			compatError = fmt.Errorf("compatibility metadata does not match the embedded catalog")
+			return
+		}
 		for i, t := range c.Versions {
-			wt.Reqf(m.Versions[i] == t.Version, "compatibility release identity differs")
+			if m.Versions[i] != t.Version {
+				compatError = fmt.Errorf("compatibility release identity differs")
+				return
+			}
 		}
 		badIdx := func(xs []int) bool {
 			return slices.ContainsFunc(xs, func(i int) bool { return i < 0 || i >= len(m.Versions) })
 		}
 		for _, k := range m.Kinds {
-			wt.Each(k.Branches, func(b CompatibilityBranch) {
-				wt.Reqf(!badIdx(b.Versions), "compatibility branch contains an invalid release")
-			})
-			wt.Each(k.Profiles, func(p CompatibilityProfile) {
-				wt.Reqf(Known(p.Representative) && !badIdx(p.Versions), "compatibility profile contains an invalid or unknown release")
-			})
+			for _, b := range k.Branches {
+				if badIdx(b.Versions) {
+					compatError = fmt.Errorf("compatibility branch contains an invalid release")
+					return
+				}
+			}
+			for _, p := range k.Profiles {
+				if !Known(p.Representative) || badIdx(p.Versions) {
+					compatError = fmt.Errorf("compatibility profile contains an invalid or unknown release")
+					return
+				}
+			}
 		}
 	})
 	return &compatMetadata, compatError
@@ -196,47 +257,71 @@ func CompatibilityIndex() (*CompatibilityMetadata, error) {
 func CompileSchema(v map[string]any) (*schema.Schema, error) {
 	return CompileSchemaContext(context.Background(), v)
 }
-func CompileSchemaContext(ctx context.Context, value map[string]any) (_ *schema.Schema, err error) {
-	defer wt.Catch(&err)
-	c := schema.NewCompiler()
-	c.DefaultDraft(schema.Draft2020)
-	c.UseLoader(noNetwork{})
-	wt.Chk(c.AddResource("urn:argocd:embedded-schema", value))
+func CompileSchemaContext(ctx context.Context, value map[string]any) (*schema.Schema, error) {
 	defer wt.Measure(ctx, "schemaCompiles", "schemaCompileNs")()
-	return c.Compile("urn:argocd:embedded-schema")
+	return schemaCompileCache.CompileValue(embeddedSchemaBaseURL, value)
 }
 func SchemaData(ver, api, kind string) (map[string]any, error) {
 	return SchemaDataContext(context.Background(), ver, api, kind)
 }
-func SchemaDataContext(ctx context.Context, ver, api, kind string) (value map[string]any, err error) {
-	defer wt.Catch(&err)
+func SchemaDataContext(ctx context.Context, ver, api, kind string) (map[string]any, error) {
 	e, ok := findSchema(ver, api, kind)
-	wt.Reqf(ok, "no collected schema for %s %s %s", ver, api, kind)
-	b := wt.Must(schemas.ReadFile("schemas/" + path.Base(e.Path)))
+	if !ok {
+		return nil, fmt.Errorf("no collected schema for %s %s %s", ver, api, kind)
+	}
+	b, err := schemas.ReadFile("schemas/" + path.Base(e.Path))
+	if err != nil {
+		return nil, err
+	}
 	defer wt.Measure(ctx, "schemaLoads", "schemaLoadNs")()
-	wt.Chk(json.Unmarshal(b, &value))
-	return value, checkKeywords(value)
+	var value map[string]any
+	if err := json.Unmarshal(b, &value); err != nil {
+		return nil, err
+	}
+	if err := checkKeywords(value); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
-func checkKeywords(value any) (err error) {
-	defer wt.Catch(&err)
+func checkKeywords(value any) error {
 	m, ok := value.(map[string]any)
-	wt.StopIf(!ok)
+	if !ok {
+		return nil
+	}
 	for k, v := range m {
 		switch k {
 		case "type", "description", "default", "const", "required", "format", "minLength", "maxLength", "pattern", "enum", "x-kubernetes-preserve-unknown-fields", "x-kubernetes-int-or-string", "x-kubernetes-list-type", "x-kubernetes-map-type":
 		case "$ref":
 			ref, ok := v.(string)
-			wt.Reqf(ok && strings.HasPrefix(ref, "#/"), "only local schema references are supported")
+			if !ok || !strings.HasPrefix(ref, "#/") {
+				return fmt.Errorf("only local schema references are supported")
+			}
 		case "properties", "$defs", "definitions":
-			for _, child := range v.(map[string]any) {
-				wt.Chk(checkKeywords(child))
+			children, ok := v.(map[string]any)
+			if !ok {
+				return fmt.Errorf("invalid %q schema map", k)
+			}
+			for _, child := range children {
+				if err := checkKeywords(child); err != nil {
+					return err
+				}
 			}
 		case "items", "additionalProperties":
-			wt.Chk(checkKeywords(v))
+			if err := checkKeywords(v); err != nil {
+				return err
+			}
 		case "anyOf", "allOf", "oneOf":
-			wt.Each(v.([]any), func(c any) { wt.Chk(checkKeywords(c)) })
+			children, ok := v.([]any)
+			if !ok {
+				return fmt.Errorf("invalid %q schema array", k)
+			}
+			for _, c := range children {
+				if err := checkKeywords(c); err != nil {
+					return err
+				}
+			}
 		default:
-			wt.Reqf(false, "unsupported OpenAPI keyword %q", k)
+			return fmt.Errorf("unsupported OpenAPI keyword %q", k)
 		}
 	}
 	return nil

@@ -36,7 +36,7 @@ environments under a common parent, use explicit scopes or separate editor roots
 
 ## File configuration
 
-The loader in [workspace.go](../internal/workspace/workspace.go) rejects unknown
+The loader in [config.go](../internal/workspace/config.go) rejects unknown
 fields, invalid types, unsupported `schemaVersion` and invalid policy values.
 
 | Field | Default and behavior |

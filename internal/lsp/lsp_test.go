@@ -150,8 +150,8 @@ func TestConfigPinWaitsForRootReady(t *testing.T) {
 			reqT(t, promoted && early && latest.stats.Complete, "fixture did not cover publication before Ready")
 			acts := pins(latest)
 			reqT(t, len(acts) == 1, "complete root must offer pin: %#v", acts)
-			d := acts[0].(M)["data"].(fixData)
-			reqT(t, d.URI == cfgURI && d.Target == "3.5.6" && d.NewText == "    targetVersion: \"3.5.6\"\n", "pin mismatch: %+v", d)
+			d := acts[0].(codeActionItem).Data
+			reqT(t, d != nil && d.URI == cfgURI && d.Target == "3.5.6" && d.NewText == "    targetVersion: \"3.5.6\"\n", "pin mismatch: %+v", d)
 		})
 	}
 }

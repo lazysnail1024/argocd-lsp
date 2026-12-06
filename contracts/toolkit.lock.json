@@ -1,14 +1,14 @@
 {
-  "contractId": "toolkit-design-6",
-  "contractFile": "toolkit-design-6.md",
-  "contractSha256": "38734de00a5a44f0c9d9bf81be7599c3f45016f9b7928d040815e7c252967aca",
+  "contractId": "toolkit-design-8",
+  "contractFile": "toolkit-design-8.md",
+  "contractSha256": "30456eeab6cca3e24705c6cdfb5fc606157b64789fff103db367776043f2fe25",
   "provider": "k8s-crd-toolkit",
   "module": "github.com/lazysnail1024/k8s-crd-toolkit",
-  "implementationVersion": "v0.0.1-alpha.2",
-  "implementationCommit": "2668c0767ff7fa23610306031593d2c1a272966e",
+  "implementationVersion": "v0.0.1-alpha.5",
+  "implementationCommit": "552a0fbdaa49f7c02bff94d000256742cfebc30e",
   "ready": true,
   "implementationSource": "go-module-tag",
-  "sourceSHA256": "59352866aaf2934346457244a0b0af97cf46aaaf8ea13813ae120499b5ee68f7",
-  "zipSHA256": "d57750d8f02f0d703c6170486d1e2af9c1aa28cc9a6da310d45b37c9cf265468",
+  "sourceSHA256": "5ff99cd87b63ee635ad32c61baa7daa5a9ae026b2a3ec46529a451d69708c0a6",
+  "zipSHA256": "1c5fafb95e7d42ed0938dfbd9a376b807e044f8ed1aecd695d4e05a66a989089",
   "published": true
 }
