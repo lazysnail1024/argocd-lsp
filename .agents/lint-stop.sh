@@ -37,14 +37,15 @@ if [ -z "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)" ]; then
 fi
 
 GO_BIN=""
+WANT_GO="$(awk '$1=="go"{print $2; exit}' "$REPO_ROOT/go.mod" 2>/dev/null || true)"
 if [ -n "${GO:-}" ] && [ -x "${GO}" ]; then
   GO_BIN="${GO}"
-elif [ -n "${GOROOT:-}" ] && [ -x "${GOROOT}/bin/go" ]; then
-  GO_BIN="${GOROOT}/bin/go"
-elif [ -x "$REPO_ROOT/../.cache/toolchains/go1.27.3/bin/go" ]; then
-  export GOROOT="$(cd "$REPO_ROOT/../.cache/toolchains/go1.27.3" && pwd)"
+elif [ -n "$WANT_GO" ] && [ -x "$REPO_ROOT/../.cache/toolchains/go${WANT_GO}/bin/go" ]; then
+  export GOROOT="$(cd "$REPO_ROOT/../.cache/toolchains/go${WANT_GO}" && pwd)"
   export PATH="$GOROOT/bin:$PATH"
   GO_BIN="$GOROOT/bin/go"
+elif [ -n "${GOROOT:-}" ] && [ -x "${GOROOT}/bin/go" ]; then
+  GO_BIN="${GOROOT}/bin/go"
 elif command -v go >/dev/null 2>&1; then
   GO_BIN="$(command -v go)"
 fi
