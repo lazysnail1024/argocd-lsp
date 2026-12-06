@@ -74,7 +74,7 @@ notifications in [server.go](../internal/lsp/server.go). That capability alone
 does not establish how a particular host allocates visible roots to processes.
 
 The ownership and configuration rules in
-[workspace.go](../internal/workspace/workspace.go) apply to the roots actually
+[internal/workspace](../internal/workspace/) apply to the roots actually
 received by a native session:
 
 - The server reads `.argocd-ls.yaml` at each owning root. A nested configuration

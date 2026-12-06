@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -80,7 +81,13 @@ type (
 	}
 )
 
-func randomNonce() string { var b [16]byte; wt.Must(rand.Read(b[:])); return hex.EncodeToString(b[:]) }
+func randomNonce() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
 func regular(i fs.FileInfo) bool {
 	return i != nil && i.Mode().IsRegular() && i.Mode()&os.ModeSymlink == 0
 }
@@ -89,168 +96,376 @@ func validHex(v string, n int) bool {
 	b, e := hex.DecodeString(v)
 	return e == nil && len(b) == n && hex.EncodeToString(b) == v
 }
-func dirInfo(root *os.Root) (fs.FileInfo, string) {
-	f := wt.Must(root.Open("."))
+func dirInfo(root *os.Root) (fs.FileInfo, string, error) {
+	f, err := root.Open(".")
+	if err != nil {
+		return nil, "", err
+	}
 	defer f.Close()
-	info := wt.Must(f.Stat())
-	wt.Reqf(info.IsDir(), "cache handle does not name a directory")
-	return info, wt.Must(nativeDirectoryIdentity(f))
+	info, err := f.Stat()
+	if err != nil {
+		return nil, "", err
+	}
+	if !info.IsDir() {
+		return nil, "", fmt.Errorf("cache handle does not name a directory")
+	}
+	id, err := nativeDirectoryIdentity(f)
+	if err != nil {
+		return nil, "", err
+	}
+	return info, id, nil
 }
-func childRoot(parent *os.Root, name string, create bool) (*os.Root, fs.FileInfo) {
-	wt.DoIf(create, func() { e := parent.Mkdir(name, 0700); wt.ChkIf(!errors.Is(e, fs.ErrExist), e) })
-	before := wt.Must(parent.Lstat(name))
-	wt.Reqf(plainDir(before), "cache directory %q must not be a symlink or non-directory", name)
-	root := wt.Must(parent.OpenRoot(name))
-	opened, _ := dirInfo(root)
+func childRoot(parent *os.Root, name string, create bool) (*os.Root, fs.FileInfo, error) {
+	if create {
+		if err := parent.Mkdir(name, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, nil, err
+		}
+	}
+	before, err := parent.Lstat(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !plainDir(before) {
+		return nil, nil, fmt.Errorf("cache directory %q must not be a symlink or non-directory", name)
+	}
+	root, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	opened, _, err := dirInfo(root)
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, err
+	}
 	after, pathErr := parent.Lstat(name)
-	wt.DoIf(pathErr != nil || after.Mode()&os.ModeSymlink != 0 || !os.SameFile(before, opened) || !os.SameFile(opened, after), func() {
-		root.Close()
-		wt.Reqf(false, "cache directory %q changed while opening", name)
-	})
-	return root, opened
+	if pathErr != nil || after.Mode()&os.ModeSymlink != 0 || !os.SameFile(before, opened) || !os.SameFile(opened, after) {
+		_ = root.Close()
+		return nil, nil, fmt.Errorf("cache directory %q changed while opening", name)
+	}
+	return root, opened, nil
 }
 func openNamespace(create bool) (n *namespace, err error) {
-	defer func() { wt.DoIf(err != nil && n != nil, func() { n.close(); n = nil }) }()
-	defer wt.Catch(&err)
-	cache := wt.Must(filepath.Abs(wt.Must(os.UserCacheDir())))
-	wt.DoIf(create, func() { wt.Chk(os.MkdirAll(cache, 0700)) })
-	cache = wt.Must(filepath.EvalSymlinks(cache))
-	n = &namespace{cachePath: cache, directory: filepath.Join(cache, product, "render"), cache: wt.Must(os.OpenRoot(cache))}
-	n.cacheInfo, _ = dirInfo(n.cache)
-	n.product, n.productInfo = childRoot(n.cache, product, create)
-	n.base, n.baseInfo = childRoot(n.product, "render", create)
-	n.check()
+	defer func() {
+		if err != nil && n != nil {
+			_ = n.close()
+			n = nil
+		}
+	}()
+	userCache, err := os.UserCacheDir()
+	if err != nil {
+		return nil, err
+	}
+	cache, err := filepath.Abs(userCache)
+	if err != nil {
+		return nil, err
+	}
+	if create {
+		if err := os.MkdirAll(cache, 0700); err != nil {
+			return nil, err
+		}
+	}
+	cache, err = filepath.EvalSymlinks(cache)
+	if err != nil {
+		return nil, err
+	}
+	cacheRoot, err := os.OpenRoot(cache)
+	if err != nil {
+		return nil, err
+	}
+	n = &namespace{cachePath: cache, directory: filepath.Join(cache, product, "render"), cache: cacheRoot}
+	n.cacheInfo, _, err = dirInfo(n.cache)
+	if err != nil {
+		return nil, err
+	}
+	n.product, n.productInfo, err = childRoot(n.cache, product, create)
+	if err != nil {
+		return nil, err
+	}
+	n.base, n.baseInfo, err = childRoot(n.product, "render", create)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.check(); err != nil {
+		return nil, err
+	}
 	return n, nil
 }
-func sameDir(parent *os.Root, name string, expected fs.FileInfo) {
-	cur := wt.Must(parent.Lstat(name))
-	wt.Reqf(plainDir(cur) && os.SameFile(cur, expected), "cache directory identity changed: %s", name)
+func sameDir(parent *os.Root, name string, expected fs.FileInfo) error {
+	cur, err := parent.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !plainDir(cur) || !os.SameFile(cur, expected) {
+		return fmt.Errorf("cache directory identity changed: %s", name)
+	}
+	return nil
 }
-func (n *namespace) check() {
-	cur := wt.Must(os.Lstat(n.cachePath))
-	wt.Reqf(plainDir(cur) && os.SameFile(cur, n.cacheInfo), "user cache anchor changed")
-	sameDir(n.cache, product, n.productInfo)
-	sameDir(n.product, "render", n.baseInfo)
+func (n *namespace) check() error {
+	cur, err := os.Lstat(n.cachePath)
+	if err != nil {
+		return err
+	}
+	if !plainDir(cur) || !os.SameFile(cur, n.cacheInfo) {
+		return fmt.Errorf("user cache anchor changed")
+	}
+	if err := sameDir(n.cache, product, n.productInfo); err != nil {
+		return err
+	}
+	return sameDir(n.product, "render", n.baseInfo)
 }
 func (n *namespace) close() error {
 	var errs []error
-	wt.Each([]*os.Root{n.base, n.product, n.cache}, func(r *os.Root) { wt.DoIf(r != nil, func() { errs = append(errs, r.Close()) }) })
+	for _, r := range []*os.Root{n.base, n.product, n.cache} {
+		if r != nil {
+			errs = append(errs, r.Close())
+		}
+	}
 	return errors.Join(errs...)
 }
 func Create() (s *Store, err error) {
 	var n *namespace
 	defer func() {
-		wt.DoIf(err != nil && s != nil, func() { s.Close(); s = nil })
-		wt.DoIf(err != nil && s == nil && n != nil, func() { n.close() })
+		if err != nil && s != nil {
+			_ = s.Close()
+			s = nil
+		}
+		if err != nil && s == nil && n != nil {
+			_ = n.close()
+		}
 	}()
-	defer wt.Catch(&err)
-	n = wt.Must(openNamespace(true))
-	nonce := randomNonce()
+	n, err = openNamespace(true)
+	if err != nil {
+		return nil, err
+	}
+	nonce, err := randomNonce()
+	if err != nil {
+		return nil, err
+	}
 	name := "chart-" + nonce
-	wt.Chk(n.base.Mkdir(name, 0700))
-	root, info := childRoot(n.base, name, false)
+	if err := n.base.Mkdir(name, 0700); err != nil {
+		return nil, err
+	}
+	root, info, err := childRoot(n.base, name, false)
+	if err != nil {
+		return nil, err
+	}
 	s = &Store{Directory: filepath.Join(n.directory, name), ns: n, root: root, info: info, files: map[string]fileState{}}
-	_, id := dirInfo(root)
+	_, id, err := dirInfo(root)
+	if err != nil {
+		return nil, err
+	}
 	s.metadata = manifest{1, product, nonce, s.Directory, id, time.Now().UTC().Format(time.RFC3339Nano), false, []File{}}
-	s.marker = s.writeFile(MarkerName, append(wt.Must(json.Marshal(s.metadata)), '\n'), nil)
+	encoded, err := json.Marshal(s.metadata)
+	if err != nil {
+		return nil, err
+	}
+	s.marker, err = s.writeFile(MarkerName, append(encoded, '\n'), nil)
+	if err != nil {
+		return nil, err
+	}
 	return s, nil
 }
-func (s *Store) check() {
-	wt.ChkIf(s.closed, os.ErrClosed)
-	s.ns.check()
-	sameDir(s.ns.base, filepath.Base(s.Directory), s.info)
+func (s *Store) check() error {
+	if s.closed {
+		return os.ErrClosed
+	}
+	if err := s.ns.check(); err != nil {
+		return err
+	}
+	return sameDir(s.ns.base, filepath.Base(s.Directory), s.info)
 }
-func verifyFile(root *os.Root, rec File, expected fs.FileInfo) fs.FileInfo {
-	before := wt.Must(root.Lstat(rec.Name))
-	wt.Reqf(regular(before) && before.Size() == rec.Size && uint32(before.Mode()) == rec.Mode && (expected == nil || os.SameFile(before, expected)), "artifact file changed or is not regular: %s", rec.Name)
-	f := wt.Must(openRegular(root, rec.Name))
+func verifyFile(root *os.Root, rec File, expected fs.FileInfo) (fs.FileInfo, error) {
+	before, err := root.Lstat(rec.Name)
+	if err != nil {
+		return nil, err
+	}
+	if !regular(before) || before.Size() != rec.Size || uint32(before.Mode()) != rec.Mode || (expected != nil && !os.SameFile(before, expected)) {
+		return nil, fmt.Errorf("artifact file changed or is not regular: %s", rec.Name)
+	}
+	f, err := openRegular(root, rec.Name)
+	if err != nil {
+		return nil, err
+	}
 	defer f.Close()
 	opened, err := f.Stat()
-	wt.Reqf(err == nil && regular(opened) && os.SameFile(before, opened), "artifact file changed while opening: %s", rec.Name)
+	if err != nil || !regular(opened) || !os.SameFile(before, opened) {
+		return nil, fmt.Errorf("artifact file changed while opening: %s", rec.Name)
+	}
 	h := sha256.New()
-	count := wt.Must(io.Copy(h, io.LimitReader(f, rec.Size+1)))
+	count, err := io.Copy(h, io.LimitReader(f, rec.Size+1))
+	if err != nil {
+		return nil, err
+	}
 	after, e1 := f.Stat()
 	pathInfo, e2 := root.Lstat(rec.Name)
-	wt.Reqf(e1 == nil && e2 == nil && regular(pathInfo) && os.SameFile(opened, pathInfo) && count == rec.Size && after.Size() == rec.Size && uint32(after.Mode()) == rec.Mode && hex.EncodeToString(h.Sum(nil)) == rec.SHA256, "artifact content, mode or identity changed: %s", rec.Name)
-	return after
+	if e1 != nil || e2 != nil || !regular(pathInfo) || !os.SameFile(opened, pathInfo) || count != rec.Size || after.Size() != rec.Size || uint32(after.Mode()) != rec.Mode || hex.EncodeToString(h.Sum(nil)) != rec.SHA256 {
+		return nil, fmt.Errorf("artifact content, mode or identity changed: %s", rec.Name)
+	}
+	return after, nil
 }
-func (s *Store) writeFile(name string, data []byte, prev *fileState) fileState {
-	s.check()
+func (s *Store) writeFile(name string, data []byte, prev *fileState) (fileState, error) {
+	if err := s.check(); err != nil {
+		return fileState{}, err
+	}
 	tmp := name
 	if prev != nil {
-		verifyFile(s.root, prev.record, prev.info)
-		tmp = ".write-" + randomNonce()
+		if _, err := verifyFile(s.root, prev.record, prev.info); err != nil {
+			return fileState{}, err
+		}
+		nonce, err := randomNonce()
+		if err != nil {
+			return fileState{}, err
+		}
+		tmp = ".write-" + nonce
 	} else {
 		_, err := s.root.Lstat(name)
-		wt.Reqf(errors.Is(err, fs.ErrNotExist), "artifact destination is not a fresh owned leaf: %s", name)
+		if !errors.Is(err, fs.ErrNotExist) {
+			return fileState{}, fmt.Errorf("artifact destination is not a fresh owned leaf: %s", name)
+		}
 	}
-	f := wt.Must(s.root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600))
+	f, err := s.root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return fileState{}, err
+	}
 	info, infoErr := f.Stat()
 	defer func() {
-		f.Close()
+		_ = f.Close()
 		cur, e := s.root.Lstat(tmp)
-		wt.DoIf(tmp != name && e == nil && regular(cur) && info != nil && os.SameFile(info, cur), func() { _ = s.root.Remove(tmp) })
+		if tmp != name && e == nil && regular(cur) && info != nil && os.SameFile(info, cur) {
+			_ = s.root.Remove(tmp)
+		}
 	}()
-	wt.Chk(infoErr)
-	wt.Must(io.Copy(f, bytes.NewReader(data)))
-	wt.Chk(f.Sync())
-	info = wt.Must(f.Stat())
-	wt.Chk(f.Close())
-	s.check()
-	wt.DoIf(prev != nil, func() { verifyFile(s.root, prev.record, prev.info); wt.Chk(s.root.Rename(tmp, name)) })
+	if infoErr != nil {
+		return fileState{}, infoErr
+	}
+	if _, err := io.Copy(f, bytes.NewReader(data)); err != nil {
+		return fileState{}, err
+	}
+	if err := f.Sync(); err != nil {
+		return fileState{}, err
+	}
+	info, err = f.Stat()
+	if err != nil {
+		return fileState{}, err
+	}
+	if err := f.Close(); err != nil {
+		return fileState{}, err
+	}
+	if err := s.check(); err != nil {
+		return fileState{}, err
+	}
+	if prev != nil {
+		if _, err := verifyFile(s.root, prev.record, prev.info); err != nil {
+			return fileState{}, err
+		}
+		if err := s.root.Rename(tmp, name); err != nil {
+			return fileState{}, err
+		}
+	}
 	rec := File{name, int64(len(data)), wt.SHA256Hex(data), uint32(info.Mode())}
-	return fileState{rec, verifyFile(s.root, rec, info)}
+	verified, err := verifyFile(s.root, rec, info)
+	if err != nil {
+		return fileState{}, err
+	}
+	return fileState{rec, verified}, nil
 }
-func (s *Store) Write(name string, data []byte) (err error) {
+func (s *Store) Write(name string, data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer wt.Catch(&err)
-	wt.Reqf(artifactNames[name] && !s.metadata.Sealed && len(data) <= maxFileBytes, "unsupported, sealed, or oversized render artifact leaf %q", name)
+	if !artifactNames[name] || s.metadata.Sealed || len(data) > maxFileBytes {
+		return fmt.Errorf("unsupported, sealed, or oversized render artifact leaf %q", name)
+	}
 	total := int64(len(data))
 	for k, v := range s.files {
-		total += wt.Pick(k != name, v.record.Size, 0)
+		if k != name {
+			total += v.record.Size
+		}
 	}
-	wt.Reqf(total <= maxTotalBytes, "render artifact inventory exceeds %d bytes", maxTotalBytes)
-	p, ok := s.files[name]
-	s.files[name] = s.writeFile(name, data, wt.Pick(ok, &p, nil))
+	if total > maxTotalBytes {
+		return fmt.Errorf("render artifact inventory exceeds %d bytes", maxTotalBytes)
+	}
+	var prev *fileState
+	if p, ok := s.files[name]; ok {
+		prev = &p
+	}
+	st, err := s.writeFile(name, data, prev)
+	if err != nil {
+		return err
+	}
+	s.files[name] = st
 	return nil
 }
-func namesIn(root *os.Root, limit int) []fs.DirEntry {
-	f := wt.Must(root.Open("."))
+func namesIn(root *os.Root, limit int) ([]fs.DirEntry, error) {
+	f, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
 	defer f.Close()
 	entries, err := f.ReadDir(limit + 1)
-	wt.ChkIf(!errors.Is(err, io.EOF), err)
-	wt.Reqf(len(entries) <= limit, "cache directory has more than %d entries", limit)
-	return entries
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if len(entries) > limit {
+		return nil, fmt.Errorf("cache directory has more than %d entries", limit)
+	}
+	return entries, nil
 }
-func exactNames(root *os.Root, records []File) {
-	entries, expected := namesIn(root, len(artifactNames)+1), map[string]bool{MarkerName: true}
-	wt.Each(records, func(r File) { expected[r.Name] = true })
-	wt.Reqf(len(entries) == len(expected), "cache contains missing or extra files")
+func exactNames(root *os.Root, records []File) error {
+	entries, err := namesIn(root, len(artifactNames)+1)
+	if err != nil {
+		return err
+	}
+	expected := map[string]bool{MarkerName: true}
+	for _, r := range records {
+		expected[r.Name] = true
+	}
+	if len(entries) != len(expected) {
+		return fmt.Errorf("cache contains missing or extra files")
+	}
 	for _, e := range entries {
 		info, err := root.Lstat(e.Name())
-		wt.Reqf(expected[e.Name()], "cache contains an unowned file: %s", e.Name())
-		wt.Reqf(err == nil && regular(info), "cache contains a symlink, directory or nonregular file: %s", e.Name())
+		if !expected[e.Name()] {
+			return fmt.Errorf("cache contains an unowned file: %s", e.Name())
+		}
+		if err != nil || !regular(info) {
+			return fmt.Errorf("cache contains a symlink, directory or nonregular file: %s", e.Name())
+		}
 	}
+	return nil
 }
-func (s *Store) Seal() (err error) {
+func (s *Store) Seal() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer wt.Catch(&err)
-	s.check()
+	if err := s.check(); err != nil {
+		return err
+	}
 	records := make([]File, 0, len(s.files))
 	for _, st := range s.files {
-		verifyFile(s.root, st.record, st.info)
+		if _, err := verifyFile(s.root, st.record, st.info); err != nil {
+			return err
+		}
 		records = append(records, st.record)
 	}
 	slices.SortFunc(records, func(a, b File) int { return cmp.Compare(a.Name, b.Name) })
-	exactNames(s.root, records)
-	verifyFile(s.root, s.marker.record, s.marker.info)
-	wt.DoIf(!s.metadata.Sealed, func() {
+	if err := exactNames(s.root, records); err != nil {
+		return err
+	}
+	if _, err := verifyFile(s.root, s.marker.record, s.marker.info); err != nil {
+		return err
+	}
+	if !s.metadata.Sealed {
 		sealed := s.metadata
 		sealed.Sealed, sealed.Files = true, records
-		s.marker, s.metadata = s.writeFile(MarkerName, append(wt.Must(json.Marshal(sealed)), '\n'), &s.marker), sealed
-	})
+		encoded, err := json.Marshal(sealed)
+		if err != nil {
+			return err
+		}
+		marker, err := s.writeFile(MarkerName, append(encoded, '\n'), &s.marker)
+		if err != nil {
+			return err
+		}
+		s.marker, s.metadata = marker, sealed
+	}
 	return nil
 }
 func (s *Store) Close() error {
@@ -264,76 +479,162 @@ func (s *Store) Close() error {
 }
 func inspect(n *namespace, name string) (res inspected, err error) {
 	res = inspected{entry: Entry{Directory: filepath.Join(n.directory, name)}}
-	defer func() { wt.DoIf(err != nil && res.root != nil, func() { res.root.Close(); res.root = nil }) }()
-	defer wt.Catch(&err)
+	defer func() {
+		if err != nil && res.root != nil {
+			_ = res.root.Close()
+			res.root = nil
+		}
+	}()
 	nonce, ok := strings.CutPrefix(name, "chart-")
-	wt.Reqf(ok && validHex(nonce, 16), "directory is not a program-allocated render entry")
-	n.check()
-	res.root, res.info = childRoot(n.base, name, false)
+	if !ok || !validHex(nonce, 16) {
+		return res, fmt.Errorf("directory is not a program-allocated render entry")
+	}
+	if err := n.check(); err != nil {
+		return res, err
+	}
+	res.root, res.info, err = childRoot(n.base, name, false)
+	if err != nil {
+		return res, err
+	}
 	info, e := res.root.Lstat(MarkerName)
-	wt.Reqf(e == nil && regular(info) && info.Size() > 0 && info.Size() <= maxMarker, "cache ownership marker is missing or not a bounded regular file")
-	f := wt.Must(openRegular(res.root, MarkerName))
+	if e != nil || !regular(info) || info.Size() <= 0 || info.Size() > maxMarker {
+		return res, fmt.Errorf("cache ownership marker is missing or not a bounded regular file")
+	}
+	f, err := openRegular(res.root, MarkerName)
+	if err != nil {
+		return res, err
+	}
 	defer f.Close()
 	opened, e := f.Stat()
-	wt.Reqf(e == nil && regular(opened) && os.SameFile(info, opened), "cache marker changed while opening")
+	if e != nil || !regular(opened) || !os.SameFile(info, opened) {
+		return res, fmt.Errorf("cache marker changed while opening")
+	}
 	data, e := io.ReadAll(io.LimitReader(f, maxMarker+1))
-	wt.Reqf(e == nil && len(data) <= maxMarker, "cache marker is unreadable or exceeds its bound")
+	if e != nil || len(data) > maxMarker {
+		return res, fmt.Errorf("cache marker is unreadable or exceeds its bound")
+	}
 	meta, extra, dec := manifest{}, any(nil), json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	wt.Chk(dec.Decode(&meta))
-	wt.Reqf(errors.Is(dec.Decode(&extra), io.EOF), "cache marker contains trailing data")
+	if err := dec.Decode(&meta); err != nil {
+		return res, err
+	}
+	if !errors.Is(dec.Decode(&extra), io.EOF) {
+		return res, fmt.Errorf("cache marker contains trailing data")
+	}
 	rec := File{MarkerName, int64(len(data)), wt.SHA256Hex(data), uint32(opened.Mode())}
-	marker := fileState{rec, verifyFile(res.root, rec, opened)}
-	_, id := dirInfo(res.root)
+	verifiedMarker, err := verifyFile(res.root, rec, opened)
+	if err != nil {
+		return res, err
+	}
+	marker := fileState{rec, verifiedMarker}
+	_, id, err := dirInfo(res.root)
+	if err != nil {
+		return res, err
+	}
 	_, tsErr := time.Parse(time.RFC3339Nano, meta.CreatedAt)
-	wt.Reqf(meta.SchemaVersion == 1 && meta.Product == product && meta.Sealed && meta.Nonce == nonce && meta.Directory == res.entry.Directory && meta.DirectoryIdentity == id && tsErr == nil && len(meta.Files) <= len(artifactNames), "cache marker is unsealed, copied or does not match this program/directory")
+	if meta.SchemaVersion != 1 || meta.Product != product || !meta.Sealed || meta.Nonce != nonce || meta.Directory != res.entry.Directory || meta.DirectoryIdentity != id || tsErr != nil || len(meta.Files) > len(artifactNames) {
+		return res, fmt.Errorf("cache marker is unsealed, copied or does not match this program/directory")
+	}
 	seen, total := map[string]bool{}, int64(0)
 	for _, r := range meta.Files {
-		wt.Reqf(artifactNames[r.Name] && !seen[r.Name] && r.Size >= 0 && r.Size <= maxFileBytes && validHex(r.SHA256, sha256.Size), "cache inventory contains an invalid or repeated artifact")
+		if !artifactNames[r.Name] || seen[r.Name] || r.Size < 0 || r.Size > maxFileBytes || !validHex(r.SHA256, sha256.Size) {
+			return res, fmt.Errorf("cache inventory contains an invalid or repeated artifact")
+		}
 		seen[r.Name], total = true, total+r.Size
-		wt.Reqf(total <= maxTotalBytes, "cache inventory exceeds its byte bound")
-		res.files = append(res.files, fileState{r, verifyFile(res.root, r, nil)})
+		if total > maxTotalBytes {
+			return res, fmt.Errorf("cache inventory exceeds its byte bound")
+		}
+		verified, err := verifyFile(res.root, r, nil)
+		if err != nil {
+			return res, err
+		}
+		res.files = append(res.files, fileState{r, verified})
 	}
-	exactNames(res.root, meta.Files)
-	sameDir(n.base, name, res.info)
+	if err := exactNames(res.root, meta.Files); err != nil {
+		return res, err
+	}
+	if err := sameDir(n.base, name, res.info); err != nil {
+		return res, err
+	}
 	res.entry.Owned, res.entry.Files, res.entry.CreatedAt, res.marker = true, meta.Files, meta.CreatedAt, marker
 	return res, nil
 }
-func List() (result []Entry, err error) {
-	result = []Entry{}
-	defer wt.Catch(&err)
-	n, e := openNamespace(false)
-	wt.StopIf(errors.Is(e, fs.ErrNotExist))
-	wt.Chk(e)
+func List() ([]Entry, error) {
+	result := []Entry{}
+	n, err := openNamespace(false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return result, nil
+	}
+	if err != nil {
+		return result, err
+	}
 	defer n.close()
-	entries := namesIn(n.base, maxEntries)
+	entries, err := namesIn(n.base, maxEntries)
+	if err != nil {
+		return result, err
+	}
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return cmp.Compare(a.Name(), b.Name()) })
 	for _, e := range entries {
 		v, err := inspect(n, e.Name())
-		wt.DoIf(err != nil, func() { v.entry.Reason = err.Error() })
-		wt.DoIf(err == nil, func() { v.root.Close() })
+		if err != nil {
+			v.entry.Reason = err.Error()
+		} else {
+			_ = v.root.Close()
+		}
 		result = append(result, v.entry)
 	}
 	return result, nil
 }
-func Remove(directory string) (err error) {
-	defer wt.Catch(&err)
-	wt.Reqf(filepath.IsAbs(directory) && filepath.Clean(directory) == directory, "cache removal requires one absolute managed artifact directory")
-	n := wt.Must(openNamespace(false))
-	defer n.close()
-	wt.Reqf(filepath.Dir(directory) == n.directory, "refusing to remove a directory outside the default program cache")
-	name := filepath.Base(directory)
-	v := wt.Must(inspect(n, name))
-	defer v.root.Close()
-	checkPlace := func() { n.check(); sameDir(n.base, name, v.info) }
-	for _, st := range append(v.files, v.marker) {
-		checkPlace()
-		verifyFile(v.root, st.record, st.info)
-		wt.Chk(v.root.Remove(st.record.Name))
+func Remove(directory string) error {
+	if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory {
+		return fmt.Errorf("cache removal requires one absolute managed artifact directory")
 	}
-	checkPlace()
-	wt.Reqf(len(namesIn(v.root, len(artifactNames)+1)) == 0, "cache directory changed during removal; unlisted entries were preserved")
-	wt.Chk(v.root.Close())
-	checkPlace()
+	n, err := openNamespace(false)
+	if err != nil {
+		return err
+	}
+	defer n.close()
+	if filepath.Dir(directory) != n.directory {
+		return fmt.Errorf("refusing to remove a directory outside the default program cache")
+	}
+	name := filepath.Base(directory)
+	v, err := inspect(n, name)
+	if err != nil {
+		return err
+	}
+	defer v.root.Close()
+	checkPlace := func() error {
+		if err := n.check(); err != nil {
+			return err
+		}
+		return sameDir(n.base, name, v.info)
+	}
+	for _, st := range append(v.files, v.marker) {
+		if err := checkPlace(); err != nil {
+			return err
+		}
+		if _, err := verifyFile(v.root, st.record, st.info); err != nil {
+			return err
+		}
+		if err := v.root.Remove(st.record.Name); err != nil {
+			return err
+		}
+	}
+	if err := checkPlace(); err != nil {
+		return err
+	}
+	remaining, err := namesIn(v.root, len(artifactNames)+1)
+	if err != nil {
+		return err
+	}
+	if len(remaining) != 0 {
+		return fmt.Errorf("cache directory changed during removal; unlisted entries were preserved")
+	}
+	if err := v.root.Close(); err != nil {
+		return err
+	}
+	if err := checkPlace(); err != nil {
+		return err
+	}
 	return n.base.Remove(name)
 }

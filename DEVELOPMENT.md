@@ -10,7 +10,7 @@ go build -mod=readonly -o build/argocd-ls ./cmd/argocd-ls
 go vet -mod=readonly ./cmd/... ./internal/... ./tools/... ./tests/...
 go run -mod=readonly ./tools/devtool lint-repo
 go run -mod=readonly ./tools/devtool compat-metadata --check
-go test -mod=readonly -count=1 ./internal/assets ./internal/analysis ./internal/cli ./tools/...
+go test -mod=readonly -count=1 ./internal/assets ./internal/analysis ./internal/applog ./internal/cli ./tools/...
 go test -mod=readonly -race -count=1 ./internal/lsp ./internal/workspace
 ARGOCD_E2E_REPORT=artifacts/e2e/report.json go test -mod=readonly -v -count=1 ./tests/e2e/...
 ```
@@ -31,6 +31,6 @@ ARGOCD_E2E_REPORT="$PWD/artifacts/e2e/report.json" \
 ## Release identity and contracts
 
 - Release version check: `go run -mod=readonly ./tools/devtool release-version --source-commit "$(git rev-parse HEAD)"`
-- Hash-locked toolkit dependency contract: [contracts/toolkit.lock.json](contracts/toolkit.lock.json) and [contracts/toolkit-design-6.md](contracts/toolkit-design-6.md) (verified by `devtool lint-repo`).
+- Hash-locked toolkit dependency contract: [contracts/toolkit.lock.json](contracts/toolkit.lock.json) and [contracts/toolkit-design-8.md](contracts/toolkit-design-8.md) (verified by `devtool lint-repo`).
 - CI workflows: [.github/workflows/native.yml](.github/workflows/native.yml) and [.github/workflows/release.yml](.github/workflows/release.yml).
 - Standalone Zed adapter: [`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd).

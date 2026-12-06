@@ -392,11 +392,13 @@ func inspectRuntimeLibs(root string, envSlice []string, steps *[]M, goos, binPat
 	out, _ := runLogged(root, envSlice, steps, true, "objdump", "-p", binPath)
 	matches, allowed := dllNameRe.FindAllStringSubmatch(string(out), -1), map[string]bool{"kernel32.dll": true, "msvcrt.dll": true, "ntdll.dll": true, "ws2_32.dll": true, "advapi32.dll": true, "shell32.dll": true, "user32.dll": true, "iphlpapi.dll": true, "bcrypt.dll": true, "secur32.dll": true, "crypt32.dll": true, "ole32.dll": true, "oleaut32.dll": true, "combase.dll": true, "ucrtbase.dll": true}
 	wt.Reqf(len(matches) > 0, "non-system Windows runtime dependency check found no DLL imports")
+	dllLines := make([]string, 0, len(matches))
 	wt.Each(matches, func(m []string) {
 		dll := strings.ToLower(m[1])
 		wt.Reqf(allowed[dll] || strings.HasPrefix(dll, "api-ms-win-"), "non-system Windows runtime dependency requires explicit reviewed redistribution: %s", m[1])
+		dllLines = append(dllLines, strings.TrimSpace(m[0]))
 	})
-	return string(out)
+	return strings.Join(dllLines, "\n") + "\n"
 }
 func cmdNativePackage(args []string) error {
 	var fl map[string]string
@@ -412,7 +414,7 @@ func runNativePackage(root, manifestArg, outputArg string, emitStdout bool) erro
 		*outDir = validateOutputPath(root, outputArg)
 		envMap, envSlice := sanitizedBuildEnv()
 		goBin, manifestPath, m := resolveGoBin(envMap), wt.Must(filepath.Abs(manifestArg)), M{}
-		manifestRaw := readJSON(manifestPath, 4<<20, &m)
+		manifestRaw := readJSON(manifestPath, 16<<20, &m)
 		folder, platform := filepath.Dir(manifestPath), m["platform"].(string)
 		wt.Reqf(m["formatVersion"] == float64(1) && m["product"] == "argo-cd" && supportedPlatforms[platform], "invalid build manifest identity/platform")
 		identity, _ := m["identity"].(M)
@@ -599,7 +601,7 @@ func cmdReleaseStage(args []string) error {
 		fl := parseStrFlags("release-stage", args, map[string]string{"manifest": "", "output": "", "version": "", "source-commit": "", "root": ""}, "manifest", "output", "version", "source-commit")
 		root, version, commit, manifestPath, build, pkg := findRepoRoot(fl["root"]), fl["version"], fl["source-commit"], wt.Must(filepath.Abs(fl["manifest"])), M{}, M{}
 		checkReleaseInputs(root, version, commit)
-		readJSON(manifestPath, 4<<20, &build)
+		readJSON(manifestPath, 16<<20, &build)
 		checkReleaseIdentity(build["identity"].(M), version, commit)
 		platform := build["platform"].(string)
 		_, binAsset, _, _ := platformArtifacts(version, platform)

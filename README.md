@@ -111,7 +111,7 @@ scopes:
 - [Zed multi-root workspaces](docs/zed-workspaces.md)
 - [Performance & work tracing (`ARGOCD_LS_TRACE=1`)](docs/performance.md)
 - [Distribution, releases & troubleshooting](docs/distribution.md)
-- [Contributor build, lint & test guide](DEVELOPMENT.md) · [Documentation index](docs/README.md) · [Pinned toolkit contract](contracts/toolkit-design-6.md)
+- [Contributor build, lint & test guide](DEVELOPMENT.md) · [Documentation index](docs/README.md) · [Pinned toolkit contract](contracts/toolkit-design-8.md)
 
 ## License
 

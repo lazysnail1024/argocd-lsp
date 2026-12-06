@@ -1,14 +1,14 @@
 # Toolkit public API contract
 
-Contract ID: `toolkit-design-6`. Consumers pin an implementation source commit; no release is required. The provider is k8s-crd-toolkit. The current API covers source coordinates, YAML structure and effective values, compiled-schema editor queries, checked text edits, incremental facts, cancellable work-bounded symbol queries, and input/work/discovery bookkeeping. Consumers depend only on this contract and their pinned implementation, without reading provider internals. Verification evidence identifies the exact implementation and platform tested; this contract does not assert that downstream editors have adopted it.
+Contract ID: `toolkit-design-8`. Consumers pin an implementation source commit; no release is required. The provider is k8s-crd-toolkit. The current API covers source coordinates, YAML structure and effective values, compiled-schema compilation/validation/editor queries, checked text edits, incremental facts, cancellable work-bounded symbol queries, and input/work/discovery bookkeeping. Consumers depend only on this contract and their pinned implementation, without reading provider internals. Verification evidence identifies the exact implementation and platform tested; this contract does not assert that downstream editors have adopted it.
 
 This file is the sole editable source of the API definition. Consumers retain a byte-identical snapshot and its SHA-256. The contract ID describes the contract revision; Go module SemVer selects an implementation. Upgrades must explicitly update both the snapshot and implementation lock. Changing only a digest does not establish compatibility.
 
 ## Dependencies and inputs
 
-The public packages are `source`, `yamlview`, `yamlvalue`, `schemaquery`, `edit`, `index`, and `workspace`. `yamlvalue` uses `source` and `yamlview`; the other original infrastructure packages depend only on `source` within this module. `schemaquery` accepts the existing `github.com/santhosh-tekuri/jsonschema/v6` compiled graph and does not depend on the YAML or workspace packages. These packages contain no Argo GVKs or fields, bundled schemas, LSP, namespace interpretation, or product versions. Only `workspace.Scanner` performs filesystem discovery. No package writes user files, installs watchers, or accesses clusters. The native parser lazily starts at most two private workers pinned to OS threads, reused for the process lifetime to bound native allocator thread ownership. These workers only perform native parser execution; they do not schedule application analysis, discovery, or Go view construction. Other packages do not start workers. A URI is an opaque caller-supplied string; callers own path normalization and file identity. Scanner paths are native absolute filesystem paths, not URIs.
+The public packages are `source`, `yamlview`, `yamlvalue`, `schemaquery`, `schemacompile`, `schemavalidate`, `edit`, `index`, and `workspace`. `yamlvalue` uses `source` and `yamlview`; `schemaquery` uses `schemavalidate`; the other original infrastructure packages depend only on `source` within this module. `schemacompile`, `schemavalidate`, and `schemaquery` produce or accept the existing `github.com/santhosh-tekuri/jsonschema/v6` compiled graph and do not depend on the YAML or workspace packages. These packages contain no Argo GVKs or fields, bundled schemas, LSP, namespace interpretation, or product versions. Only `workspace.Scanner` performs filesystem discovery. No package writes user files, installs watchers, or accesses clusters. The native parser lazily starts at most two private workers pinned to OS threads, reused for the process lifetime to bound native allocator thread ownership. These workers only perform native parser execution; they do not schedule application analysis, discovery, or Go view construction. Other packages do not start workers. A URI is an opaque caller-supplied string; callers own path normalization and file identity. Scanner paths are native absolute filesystem paths, not URIs.
 
-The following Go declarations define the public API. See README for usage and validation. Consumers must not import internal packages; no third-party YAML AST is exposed. Compiled JSON Schema metadata is an explicit dependency of `schemaquery`, borrowed immutably. `any` below represents JSON-compatible data values, not configuration bags. There are no domain callbacks or registries.
+The following Go declarations define the public API. See README for usage and validation. Consumers must not import internal packages; no third-party YAML AST is exposed. Compiled JSON Schema metadata is an explicit dependency of `schemacompile`, `schemavalidate`, and `schemaquery`, borrowed immutably after compilation. `any` below represents JSON-compatible data values, not configuration bags. There are no domain callbacks or registries.
 
 ## source: immutable text and coordinates
 
@@ -64,7 +64,11 @@ func (d Document) Complete() bool
 func (n Node) Kind() NodeKind
 func (n Node) Span() source.Span
 func (n Node) Members() []Member
+func (n Node) MemberCount() int
+func (n Node) MemberAt(index int) Member
 func (n Node) Elements() []Node
+func (n Node) ElementCount() int
+func (n Node) ElementAt(index int) Node
 func (n Node) Raw() string
 func (n Node) Damaged() bool
 ```
@@ -76,7 +80,7 @@ func (n Node) Damaged() bool
 - An empty document has an Empty root. Damaged nodes have kind Error or Damaged=true and must not masquerade as ordinary scalars. Empty documents have Complete=true; damaged documents have Complete=false. Adjacent complete documents that can be reliably recovered remain usable.
 - Ordinary syntax damage is recorded in Issues and may return a partial View. Infrastructure failures, cancellation, and budget overruns return errors; their results must not be treated as complete views. Context cancellation uses the standard cancellation error chain.
 - Fixed supported limits are 5 MiB of input, 2,000 documents per stream, and syntax depth 256. Exceeding a limit explicitly returns an error. There is no budget policy interface. Future increases require resource and cancellation validation first.
-- Documents, Issues, Members, and Elements return copies that cannot mutate internal state. The same snapshot produces the same observable structure. Nodes belong only to that input and must not be used to edit another revision.
+- Documents, Issues, Members, and Elements return copies that cannot mutate internal state. MemberCount, MemberAt, ElementCount, and ElementAt provide zero-allocation read-only indexed access over the same immutable children (out-of-range indices return zero values). The same snapshot produces the same observable structure. Nodes belong only to that input and must not be used to edit another revision.
 - A complete syntax view does not establish that an object is valid Kubernetes input or passes domain checks.
 
 ## yamlvalue: effective values and source provenance
@@ -123,22 +127,86 @@ type Result struct {
     Ambiguous bool
     Complete bool
 }
+type PropertyInfo struct {
+    Name, Type, Description string
+    Default *any
+    Deprecated, Required bool
+    Nodes []*jsonschema.Schema
+}
+type Prepared struct { /* private */ }
+type Cursor struct { /* private */ }
 var ErrBudget error
 var ErrUnsupported error
 func Lookup(ctx context.Context, root *jsonschema.Schema, path []string, value any, limits Limits) (Result, error)
 func Values(ctx context.Context, root *jsonschema.Schema, path []string, value any, limits Limits) ([]any, error)
 func AllowsKey(ctx context.Context, root *jsonschema.Schema, path []string, value any, limits Limits) (bool, error)
 func Type(ctx context.Context, root *jsonschema.Schema, path []string, value any, limits Limits) (string, error)
+func Properties(ctx context.Context, root *jsonschema.Schema, path []string, value any, limits Limits) ([]PropertyInfo, bool, error)
 func SelectShapes(ctx context.Context, branches []*jsonschema.Schema, value any, active []string, limits Limits) ([]*jsonschema.Schema, error)
+
+func Prepare(root *jsonschema.Schema) *Prepared
+func (p *Prepared) Root(ctx context.Context, value any, limits Limits) (Cursor, error)
+func (p *Prepared) At(ctx context.Context, path []string, value any, limits Limits) (Cursor, error)
+func (p *Prepared) Lookup(ctx context.Context, path []string, value any, limits Limits) (Result, error)
+func (p *Prepared) Properties(ctx context.Context, path []string, value any, limits Limits) ([]PropertyInfo, bool, error)
+
+func (c Cursor) Nodes() []*jsonschema.Schema
+func (c Cursor) Ambiguous() bool
+func (c Cursor) Empty() bool
+func (c Cursor) StepProperty(ctx context.Context, key string, childValue any, limits Limits) (Cursor, error)
+func (c Cursor) StepItem(ctx context.Context, index int, childValue any, limits Limits) (Cursor, error)
+func (c Cursor) AllowsKey(ctx context.Context, key string, limits Limits) (bool, error)
+func (c Cursor) Type(ctx context.Context, limits Limits) (string, error)
+func (c Cursor) Properties(ctx context.Context, limits Limits) ([]PropertyInfo, error)
 ```
 
-- Callers compile, load, select, and retain schemas. The compiled graph and input value must remain immutable during a call. Returned schema pointers refer to that graph. The package owns no compiler, registry, persistent cache, product-version rules, YAML parser, or validator replacement.
+- Callers compile, load, select, and retain schemas. The compiled graph and input value must remain immutable during a call. Returned schema pointers refer to that graph. The package owns no compiler, registry, persistent cache, product-version rules, or YAML parser.
 - Paths use property names and decimal array indices. Queries traverse properties/items, static references, and allOf/anyOf/oneOf. Explicit finite sibling constraints select viable alternatives; the active path is excluded so an unfinished field does not hide its own repair candidates. Ambiguous means multiple shapes remain possible, not that the document is invalid.
 - Values returns deduplicated finite enum/const candidates in deterministic JSON-representation order. Candidate validation uses the existing compiled validator and preserves exactly-one semantics for oneOf. Lookup and acceptance checks share one work budget; partial candidates never masquerade as a complete result.
 - AllowsKey respects enclosing object closure without requiring placeholder values or a completed object. Product annotations such as Kubernetes preserve-unknown-fields must be reflected in the supplied open schema or handled by the consumer. Type returns the queried type description; an empty successful result and an error have different meanings.
-- SelectShapes compares existing field names and ignores the active field, missing required values, ordinary value errors, and negative `not` assertions. A negative assertion in another field cannot prevent querying an independent field. This does not relax Lookup/Values path checks or the compiled validator; conditional and dynamic shapes remain explicitly unsupported. The caller decides whether an empty selection retains its original version catalog.
+- Properties returns all allowed object properties at the target position in deterministic name order, aggregating type descriptions, documentation annotations (`Description`, `Default`, `Deprecated`), `Required` status, and deduplicated child schema nodes in one query.
+- Prepare builds an immutable, concurrency-safe read-only static index over a compiled `*jsonschema.Schema` graph (handling cyclic graphs safely without caching document values). `Cursor` values are immutable and support incremental single-step traversal (`StepProperty`, `StepItem`) and batched property inspection (`AllowsKey`, `Type`, `Properties`) without re-traversing from the root. Canonicalized cursors may elide empty pure-`$ref` forwarding wrappers while preserving all constraint-bearing and annotation-bearing nodes.
+- SelectShapes compares existing field names and ignores the active field, missing required values, ordinary value errors, and negative `not` assertions. Branches sharing identical `*jsonschema.Schema` subtrees are evaluated jointly without mutating the input slice. A negative assertion in another field cannot prevent querying an independent field. This does not relax Lookup/Values path checks or the compiled validator; conditional and dynamic shapes remain explicitly unsupported. The caller decides whether an empty selection retains its original version catalog.
 - Unsupported path-dependent constructs, including conditional/dynamic shapes inspected by the query, return ErrUnsupported. Exhaustion returns ErrBudget. A failed Lookup has Complete=false and no complete partial answer. Consumers must propagate unknown/incomplete state and must not interpret either error as a missing field or safe edit.
 - Zero Limits fields use Work=100000 and Depth=256; negative limits permit no work. A validator call counts as one visit. Context is checked between operations, but the validator does not expose preemption within a call; callers must also bound schema and value sizes. Work limits are not a wall-clock deadline.
+
+## schemacompile: fast Draft 2020-12 JSON Schema compilation
+
+```go
+type Options struct {
+    DeduplicateSubtrees bool
+}
+type Cache struct { /* private */ }
+func NewCache() *Cache
+func Compile(url string, raw []byte) (*jsonschema.Schema, error)
+func CompileWithOptions(url string, raw []byte, opts Options) (*jsonschema.Schema, error)
+func CompileValue(url string, doc any) (*jsonschema.Schema, error)
+func (c *Cache) Compile(url string, raw []byte) (*jsonschema.Schema, error)
+func (c *Cache) CompileWithOptions(url string, raw []byte, opts Options) (*jsonschema.Schema, error)
+func (c *Cache) CompileValue(url string, doc any) (*jsonschema.Schema, error)
+```
+
+- Compile and CompileValue compile a raw JSON Schema document or a caller-decoded JSON value (`bool` or `map[string]any`) directly into a standard `*jsonschema.Schema` graph compatible with `(*jsonschema.Schema).Validate`, `schemavalidate`, and `schemaquery`.
+- For standard Draft 2020-12 CRD subsets (including local `#/$defs/...` references, combinators, type/enum/const/object/array/string/number constraints, and annotations), Compile constructs the compiled graph via single-pass forward-cursor JSON scanning and slab allocation, preserving exact `jsonschema/v6` JSON Pointer `Location` strings (RFC 6901 + RFC 3986 path-segment escaping) on every node.
+- `Options{DeduplicateSubtrees: true}` enables single-pass prefix-indexed inline subtree sharing within a document to reduce compile time and heap usage on large flattened CRD schemas without `$defs`; deduplicated inline subschemas retain the `Location` of their first occurrence.
+- Any construct outside the fast subset (external `$ref`, `$dynamicRef`, `$anchor`, older `$schema` drafts, `unevaluatedProperties`/`unevaluatedItems`, content keywords, legacy `dependencies`/`additionalItems`, relative resource URLs, invalid JSON, or invalid metaschema values) transparently falls back to an offline `jsonschema.NewCompiler()` configured with `DefaultDraft(jsonschema.Draft2020)` and an external-load-rejecting `URLLoader` (no network or filesystem reads).
+- `Cache` is a concurrency-safe optional cache that shares identical compiled `$defs` pointers (retaining the first compiled `Location`), compiled enums, and compiled regexps across multiple `Compile`/`CompileWithOptions`/`CompileValue` calls. Compiled schemas returned by this package must be treated as immutable by callers.
+
+## schemavalidate: fast JSON Schema validation and memoization
+
+```go
+type Memo struct { /* private */ }
+func NewMemo() *Memo
+func (m *Memo) Reset()
+func Valid(s *jsonschema.Schema, v any) bool
+func ValidMemo(s *jsonschema.Schema, v any, memo *Memo) bool
+func Validate(s *jsonschema.Schema, v any) error
+func ValidateMemo(s *jsonschema.Schema, v any, memo *Memo) error
+```
+
+- Valid and ValidMemo report whether JSON-compatible value `v` satisfies compiled schema `s` with results equivalent to `s.Validate(v) == nil`. For common Draft 2020-12 subsets they execute zero-allocation boolean validation; any unsupported construct (`Format`, `ContentEncoding`, `ContentMediaType`, `ContentSchema`, `DynamicRef`, `RecursiveRef`, `UnevaluatedProperties`, `UnevaluatedItems`, `Extensions`, `DependentSchemas`, `Dependencies`, `PropertyNames`, legacy tuple `Items`) transparently delegates to `s.Validate(v)`.
+- `Memo` caches per-call `(schema, composite-value)` validation outcomes across shared `*jsonschema.Schema` subtrees (such as multi-version `anyOf` compatibility checks). A `Memo` is NOT safe for concurrent use and MUST be scoped to immutable values (call `Reset` or allocate a fresh `Memo` if the underlying maps/slices are mutated). Passing a `nil` `Memo` disables memoization.
+- Validate and ValidateMemo return `nil` on the fast valid path and delegate to `s.Validate(v)` to produce full structured `*jsonschema.ValidationError` diagnostics only when validation fails.
 
 ## edit: atomic text replacements on one snapshot
 

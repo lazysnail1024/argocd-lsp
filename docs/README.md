@@ -11,7 +11,7 @@ Installation and release instructions describe published artifacts. Development 
 | Bundled version catalog, schema behavior and compatibility limits | [Version support](multi-version-support.md) |
 | Native server and Zed adapter installation, release and rollback | [Distribution](distribution.md) |
 | Zed multi-root workspaces | [Zed workspaces](zed-workspaces.md) |
-| Shared toolkit API for the pinned dependency | [Toolkit contract](../contracts/toolkit-design-6.md) |
+| Shared toolkit API for the pinned dependency | [Toolkit contract](../contracts/toolkit-design-8.md) |
 | Observing loaded bytes and behavior in an actual Zed session | [Host acceptance in zed-argocd](https://github.com/lazysnail1024/zed-argocd/blob/main/tests/HOST_ACCEPTANCE.md) |
 
 [Native release notes](native-release-notes.md) supply the native release workflow body; Zed adapter release notes live in [`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd/blob/main/release-notes.md).
