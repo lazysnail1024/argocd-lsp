@@ -243,7 +243,7 @@ type (
 		catalog                                            *workspace.Catalog
 		scope                                              index.Scope
 		scopeName, root, override                          string
-		complete, allProjects, localOnly, allScope         bool
+		complete, allProjects, localOnly, allScope, diskLocal bool
 		projectGeneration, scopeGeneration, diskGeneration uint64
 		hashes                                             map[source.URI][32]byte
 		candidates                                         map[index.Key][]index.Definition

@@ -62,7 +62,7 @@ argocd-ls explain-compatibility --root . --file app.yaml
 
 ## Helm Sources and Explicit Rendering
 
-- **Conservative source navigation:** Plain YAML inside charts receives full analysis. Raw Helm templates support static literal navigation for project and source-reference fields when surrounding YAML structure is static; control flow (`if`/`range`), includes, and dynamic keys safely withhold navigation instead of guessing.
+- **Conservative source navigation:** Plain YAML inside charts receives full analysis. Raw Helm templates support read-only definition navigation for static `spec.project`, source `ref`, and explicitly mapped `valueFiles` fields when non-key fields use single-line scalar expressions (including common Sprig pipes and single-line `include`); control flow (`if`/`range`/`with`/`define`), multi-line block injections (`toYaml | nindent`, `include ... | nindent`), and dynamic keys safely withhold navigation instead of guessing.
 - **Explicit chart rendering (Helm 3 & 4):** Never triggered implicitly on open or save. Run `argocd-ls render-check` or invoke **Render chart and check Argo CD (saved files)** from your editor's code actions (with optional named `renderProfiles` in `.argocd-ls.yaml` `schemaVersion: 2`). Generated artifacts are tracked in a verified user cache inspected/cleaned with `argocd-ls render-cache`.
 
 ## CLI Commands & Configuration

@@ -51,27 +51,308 @@ func Symbols(documents []Document, uri string) []Symbol {
 	return out
 }
 
-func Definition(documents []Document, options DomainOptions, uri string, p Position) []Location {
-	out, docs := []Location{}, queryDocuments(documents)
+func unknownPathsBelow(unknown map[string]bool, parts []string) map[string]bool {
+	if len(unknown) == 0 {
+		return nil
+	}
+	prefix := strings.Join(parts, "/")
+	var out map[string]bool
+	for u, isUnknown := range unknown {
+		if !isUnknown {
+			continue
+		}
+		if u == "" || u == prefix || (len(prefix) > len(u) && prefix[len(u)] == '/' && strings.HasPrefix(prefix, u)) {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[""] = true
+		} else if rest, ok := strings.CutPrefix(u, prefix+"/"); ok {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[rest] = true
+		}
+	}
+	return out
+}
+
+func pathUnknown(doc Document, parts []string) bool {
+	if len(doc.UnknownPaths) == 0 {
+		return false
+	}
+	if doc.UnknownPaths[""] {
+		return true
+	}
+	full := strings.Join(parts, "/")
+	if doc.UnknownPaths[full] {
+		return true
+	}
+	for u, unknown := range doc.UnknownPaths {
+		if unknown && len(full) > len(u) && full[len(u)] == '/' && strings.HasPrefix(full, u) {
+			return true
+		}
+	}
+	return false
+}
+
+func definitionQueryDocuments(documents []Document) []Document {
+	docs := queryDocuments(documents)
 	for _, doc := range documents {
 		if doc.Kind == "ApplicationSet" {
 			eachGenTemplate(specObj(doc), false, func(i int, k string, val M) {
 				parts := []string{"spec", "generators", strconv.Itoa(i), k, "template"}
 				if val != nil {
-					docs = append(docs, Document{Snapshot: doc.Snapshot, Root: locate(doc.Root, parts), Value: val, Origin: doc.originBelow(parts), Kind: "Application", Target: doc.Target})
+					docs = append(docs, Document{
+						Snapshot:     doc.Snapshot,
+						Root:         locate(doc.Root, parts),
+						Value:        val,
+						Origin:       doc.originBelow(parts),
+						UnknownPaths: unknownPathsBelow(doc.UnknownPaths, parts),
+						Kind:         "Application",
+						Target:       doc.Target,
+					})
 				}
 			})
 		}
 	}
+	return docs
+}
+
+func dedupLocations(locs []Location) []Location {
+	if len(locs) <= 1 {
+		return locs
+	}
+	seen := make(map[Location]bool, len(locs))
+	out := make([]Location, 0, len(locs))
+	for _, loc := range locs {
+		if !seen[loc] {
+			seen[loc] = true
+			out = append(out, loc)
+		}
+	}
+	return out
+}
+
+func hasUnknownSourceRef(doc Document) bool {
+	for p, unknown := range doc.UnknownPaths {
+		if !unknown {
+			continue
+		}
+		if p == "" || p == "spec" || p == "spec/sources" || (strings.HasPrefix(p, "spec/sources/") && (strings.HasSuffix(p, "/ref") || strings.Count(p, "/") == 2)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStaticRelPath(p string) bool {
+	if p == "" || strings.Contains(p, "{{") || strings.Contains(p, "://") || strings.HasPrefix(p, "/") || strings.ContainsAny(p, "\\\x00\r\n") {
+		return false
+	}
+	if len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) {
+		return false
+	}
+	return true
+}
+
+func staticSourceCoords(doc Document, src M, srcParts []string, requirePath bool) (repoURL, targetRevision, sourcePath string, ok bool) {
+	if src == nil || pathUnknown(doc, srcParts) {
+		return "", "", "", false
+	}
+	if pathUnknown(doc, appendPath(srcParts, "repoURL")) || pathUnknown(doc, appendPath(srcParts, "targetRevision")) {
+		return "", "", "", false
+	}
+	repoURL = literal(src["repoURL"])
+	if repoURL == "" || strings.Contains(repoURL, "{{") {
+		return "", "", "", false
+	}
+	if rawRev, present := src["targetRevision"]; present && rawRev != nil {
+		rev, isStr := rawRev.(string)
+		if !isStr {
+			return "", "", "", false
+		}
+		targetRevision = rev
+	}
+	if strings.Contains(targetRevision, "{{") {
+		return "", "", "", false
+	}
+	if requirePath {
+		if pathUnknown(doc, appendPath(srcParts, "path")) {
+			return "", "", "", false
+		}
+		sourcePath = literal(src["path"])
+		if !isStaticRelPath(sourcePath) {
+			return "", "", "", false
+		}
+	}
+	return repoURL, targetRevision, sourcePath, true
+}
+
+func valueFileDefinition(doc Document, options DomainOptions, p Position) ([]Location, bool) {
+	if doc.Kind != "Application" {
+		return nil, false
+	}
+	off, err := offsetOf(doc.Snapshot, p)
+	if err != nil {
+		return nil, false
+	}
+	spec := specObj(doc)
+	sources := objectSlice(spec["sources"])
+	ctx := cmp.Or(options.Context, context.Background())
+	if len(sources) > 0 {
+		refsActive := sourceRefsActive(doc.Target, len(sources))
+		for i, rawSrc := range sources {
+			src := object(rawSrc)
+			srcParts := []string{"spec", "sources", itoaFast(i)}
+			if refsActive {
+				refParts := appendPath(srcParts, "ref")
+				if literal(src["ref"]) != "" && doc.exact(refParts) && contains(doc, doc.location(refParts), p) {
+					if name, defs, _, ok := sourceReferences(doc, p); ok {
+						return defs[name], true
+					}
+					return []Location{}, true
+				}
+			}
+			helm := object(src["helm"])
+			if helm == nil {
+				continue
+			}
+			for _, u := range helmValuePaths(helm) {
+				fieldParts := appendPath(srcParts, append([]string{"helm"}, u.path...)...)
+				if !doc.exact(fieldParts) {
+					continue
+				}
+				node := doc.location(fieldParts)
+				if !contains(doc, node, p) {
+					continue
+				}
+				val := literal(u.value)
+				if val == "" || strings.Contains(val, "{{") || pathUnknown(doc, fieldParts) {
+					return []Location{}, true
+				}
+				if strings.HasPrefix(val, "$") {
+					if !refsActive {
+						return []Location{}, true
+					}
+					name, defs, _, ok := sourceReferences(doc, p)
+					if !ok {
+						return []Location{}, true
+					}
+					refName, subpath, hasSlash := strings.Cut(val[1:], "/")
+					raw, sp, _ := unquoteSpan(node.Raw(), node.Span())
+					onSubpath := hasSlash && subpath != "" && strings.HasPrefix(raw, "$"+refName+"/") && off > sp.Start+1+len(refName)
+					if onSubpath && isStaticRelPath(subpath) && options.ResolveLocalFile != nil && len(defs[name]) == 1 && !hasUnknownSourceRef(doc) {
+						refIdx, refCount := -1, 0
+						for j, candRaw := range sources {
+							if literal(object(candRaw)["ref"]) == refName {
+								refIdx = j
+								refCount++
+							}
+						}
+						if refCount == 1 && refIdx >= 0 {
+							refSrc := object(sources[refIdx])
+							refSrcParts := []string{"spec", "sources", itoaFast(refIdx)}
+							if literal(refSrc["chart"]) == "" && !pathUnknown(doc, appendPath(refSrcParts, "chart")) {
+								if repoURL, rev, _, okCoords := staticSourceCoords(doc, refSrc, refSrcParts, false); okCoords {
+									if targetURI, found := options.ResolveLocalFile(ctx, repoURL, rev, "", subpath); found {
+										return []Location{{URI: targetURI}}, true
+									}
+								}
+							}
+						}
+					}
+					return defs[name], true
+				}
+				if options.ResolveLocalFile == nil || !isStaticRelPath(val) {
+					return []Location{}, true
+				}
+				if repoURL, rev, srcPath, okCoords := staticSourceCoords(doc, src, srcParts, true); okCoords {
+					if targetURI, found := options.ResolveLocalFile(ctx, repoURL, rev, srcPath, val); found {
+						return []Location{{URI: targetURI}}, true
+					}
+				}
+				return []Location{}, true
+			}
+		}
+		return nil, false
+	}
+	src := object(spec["source"])
+	if src == nil || options.ResolveLocalFile == nil {
+		return nil, false
+	}
+	helm := object(src["helm"])
+	if helm == nil {
+		return nil, false
+	}
+	for _, u := range helmValuePaths(helm) {
+		fieldParts := appendPath(pathSpecSource, append([]string{"helm"}, u.path...)...)
+		if !doc.exact(fieldParts) {
+			continue
+		}
+		node := doc.location(fieldParts)
+		if !contains(doc, node, p) {
+			continue
+		}
+		val := literal(u.value)
+		if val == "" || strings.HasPrefix(val, "$") || !isStaticRelPath(val) || pathUnknown(doc, fieldParts) {
+			return []Location{}, true
+		}
+		if repoURL, rev, srcPath, okCoords := staticSourceCoords(doc, src, pathSpecSource, true); okCoords {
+			if targetURI, found := options.ResolveLocalFile(ctx, repoURL, rev, srcPath, val); found {
+				return []Location{{URI: targetURI}}, true
+			}
+		}
+		return []Location{}, true
+	}
+	return nil, false
+}
+
+// ProjectDefinitionTarget reports the static spec.project name when p selects
+// an exact Application or ApplicationSet template spec.project value in uri.
+func ProjectDefinitionTarget(documents []Document, uri string, p Position) (string, bool) {
+	checkApp := func(doc Document) (string, bool) {
+		project := literal(specObj(doc)["project"])
+		if project == "" || strings.Contains(project, "{{") || pathUnknown(doc, pathSpecProject) {
+			return "", false
+		}
+		if doc.exact(pathSpecProject) && contains(doc, doc.location(pathSpecProject), p) {
+			return project, true
+		}
+		return "", false
+	}
+	for _, doc := range documents {
+		if docURI(doc) != uri {
+			continue
+		}
+		switch doc.Kind {
+		case "Application":
+			if project, ok := checkApp(doc); ok {
+				return project, true
+			}
+		case "ApplicationSet":
+			for _, d := range definitionQueryDocuments([]Document{doc}) {
+				if d.Kind == "Application" {
+					if project, ok := checkApp(d); ok {
+						return project, true
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func Definition(documents []Document, options DomainOptions, uri string, p Position) []Location {
+	out, docs := []Location{}, definitionQueryDocuments(documents)
 	for _, doc := range docs {
 		if docURI(doc) == uri {
-			if name, defs, _, ok := sourceReferences(doc, p); ok {
-				return defs[name]
+			if locs, handled := valueFileDefinition(doc, options, p); handled {
+				return dedupLocations(locs)
 			}
 		}
 	}
 	for _, doc := range docs {
-		if project := literal(specObj(doc)["project"]); docURI(doc) == uri && doc.Kind == "Application" && project != "" && doc.exact(pathSpecProject) && contains(doc, doc.location(pathSpecProject), p) {
+		if project := literal(specObj(doc)["project"]); docURI(doc) == uri && doc.Kind == "Application" && project != "" && !strings.Contains(project, "{{") && !pathUnknown(doc, pathSpecProject) && doc.exact(pathSpecProject) && contains(doc, doc.location(pathSpecProject), p) {
 			for _, cand := range docs {
 				if cand.Kind == "AppProject" && cand.exact(pathMetadataName) && metaStr(cand, "name") == project && (options.ControlPlaneNamespace == "" || metaStr(cand, "namespace") == options.ControlPlaneNamespace) {
 					out = append(out, Location{docURI(cand), cand.rangeAt(pathMetadataName)})
@@ -79,7 +360,7 @@ func Definition(documents []Document, options DomainOptions, uri string, p Posit
 			}
 		}
 	}
-	return out
+	return dedupLocations(out)
 }
 
 func References(documents []Document, options DomainOptions, uri string, p Position, includeDecl bool) []Location {
@@ -1169,29 +1450,100 @@ func ProjectCandidateDeclarations(documents []Document, name string, limit int) 
 	return items, complete
 }
 
+type helmActionSpan struct {
+	span      source.Span
+	trimLeft  bool
+	trimRight bool
+}
+
+func isDisallowedHelmFunc(name string) bool {
+	switch name {
+	case "toYaml", "mustToYaml",
+		"toPrettyJson", "mustToPrettyJson",
+		"toToml", "mustToToml",
+		"nindent", "indent",
+		"tpl", "println",
+		"wrap", "wrapWith",
+		"fail", "lookup", "call",
+		"fromYaml", "fromYamlArray",
+		"fromJson", "fromJsonArray", "mustFromJson",
+		"fromToml":
+		return true
+	}
+	return false
+}
+
+func helmScalarActionAllowed(n *parse.ActionNode) bool {
+	return n != nil && helmScalarPipeAllowed(n.Pipe, 0)
+}
+
+func helmScalarPipeAllowed(pipe *parse.PipeNode, depth int) bool {
+	if pipe == nil || depth > 16 || len(pipe.Decl) != 0 || len(pipe.Cmds) == 0 {
+		return false
+	}
+	for _, cmd := range pipe.Cmds {
+		if cmd == nil || len(cmd.Args) == 0 {
+			return false
+		}
+		for _, arg := range cmd.Args {
+			if !helmScalarArgAllowed(arg, depth) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func helmScalarArgAllowed(arg parse.Node, depth int) bool {
+	if depth > 16 || arg == nil {
+		return false
+	}
+	switch a := arg.(type) {
+	case *parse.FieldNode:
+		return len(a.Ident) == 0 || a.Ident[0] != "Files"
+	case *parse.DotNode, *parse.NumberNode, *parse.BoolNode, *parse.NilNode:
+		return true
+	case *parse.VariableNode:
+		return len(a.Ident) > 0 && a.Ident[0] == "$" && (len(a.Ident) == 1 || a.Ident[1] != "Files")
+	case *parse.StringNode:
+		return !strings.ContainsAny(a.Text, "\r\n")
+	case *parse.IdentifierNode:
+		return !isDisallowedHelmFunc(a.Ident)
+	case *parse.ChainNode:
+		return helmScalarArgAllowed(a.Node, depth+1)
+	case *parse.PipeNode:
+		return helmScalarPipeAllowed(a, depth+1)
+	default:
+		return false
+	}
+}
+
 func HelmSourceDocuments(ctx context.Context, s source.Snapshot, target string) []Document {
-	text := s.Text()
-	tree, err := parseGoTemplate("source", text)
-	if err != nil {
+	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
+	text := s.Text()
+	t := parse.New("source")
+	t.Mode = parse.SkipFuncCheck | parse.ParseComments
+	treeSet := map[string]*parse.Tree{}
+	tree, err := t.Parse(text, "{{", "}}", treeSet)
+	if err != nil || len(treeSet) != 1 {
+		return nil
+	}
+	actionCount := 0
 	for _, node := range tree.Root.Nodes {
 		switch n := node.(type) {
 		case *parse.TextNode:
 		case *parse.ActionNode:
-			if len(n.Pipe.Decl) != 0 || len(n.Pipe.Cmds) != 1 || len(n.Pipe.Cmds[0].Args) != 1 {
+			if !helmScalarActionAllowed(n) {
 				return nil
 			}
-			switch n.Pipe.Cmds[0].Args[0].(type) {
-			case *parse.FieldNode, *parse.StringNode, *parse.NumberNode, *parse.BoolNode:
-			default:
-				return nil
-			}
+			actionCount++
 		default:
 			return nil
 		}
 	}
-	masked, spans := []byte(text), []source.Span{}
+	masked, actions := []byte(text), make([]helmActionSpan, 0, actionCount)
 	for cursor := 0; cursor < len(text); {
 		rel := strings.Index(text[cursor:], "{{")
 		if rel < 0 {
@@ -1215,11 +1567,24 @@ func HelmSourceDocuments(ctx context.Context, s source.Snapshot, target string) 
 				end = i + 2
 			}
 		}
-		if end < 0 || strings.HasPrefix(text[start:], "{{-") || strings.HasSuffix(text[start:end], "-}}") {
+		if end < 0 {
 			return nil
 		}
+		ls := lineStartOf(text, start)
+		if isSpacesOrTabs(text[ls:start]) {
+			return nil
+		}
+		trimLeft := start+3 < end-2 && text[start+2] == '-' && (text[start+3] == ' ' || text[start+3] == '\t')
+		trimRight := end-4 >= start+2 && text[end-3] == '-' && (text[end-4] == ' ' || text[end-4] == '\t')
 		copy(masked[start:end], bytes.Repeat([]byte{'x'}, end-start))
-		spans, cursor = append(spans, source.Span{Start: start, End: end}), end
+		actions, cursor = append(actions, helmActionSpan{
+			span:      source.Span{Start: start, End: end},
+			trimLeft:  trimLeft,
+			trimRight: trimRight,
+		}), end
+	}
+	if len(actions) != actionCount {
+		return nil
 	}
 	projSnap, err := source.New(s.URI(), s.Revision(), string(masked))
 	if err != nil {
@@ -1229,17 +1594,32 @@ func HelmSourceDocuments(ctx context.Context, s source.Snapshot, target string) 
 	if err != nil || len(view.Issues()) != 0 {
 		return nil
 	}
-	out := []Document{}
+	out, matchedActions := []Document{}, 0
 	for _, syntax := range view.Documents() {
+		if ctx != nil && ctx.Err() != nil {
+			return nil
+		}
 		val, err := projectValues(ctx, projSnap, syntax)
 		if err != nil {
 			return nil
 		}
 		doc := Document{Snapshot: s, Root: syntax.Root(), Value: object(val.Value), Origin: val.Origin, Target: target, UnknownPaths: map[string]bool{}}
-		for _, sp := range spans {
+		for _, act := range actions {
+			sp := act.span
 			if sp.Start >= syntax.Span().Start && sp.Start < syntax.Span().End {
+				matchedActions++
 				parts, node, key, ok := at(syntax.Root(), sp.Start, nil)
 				if !ok || len(parts) == 0 || key || node.Kind() != yamlview.Scalar || sp.End > node.Span().End || !doc.exact(parts) {
+					return nil
+				}
+				nSpan := node.Span()
+				if strings.ContainsAny(text[nSpan.Start:nSpan.End], "\r\n") {
+					return nil
+				}
+				if act.trimLeft && isSpacesOrTabs(text[nSpan.Start:sp.Start]) {
+					return nil
+				}
+				if act.trimRight && isSpacesOrTabs(text[sp.End:nSpan.End]) {
 					return nil
 				}
 				switch p := valueAt(doc.Value, parts[:len(parts)-1]).(type) {
@@ -1261,6 +1641,9 @@ func HelmSourceDocuments(ctx context.Context, s source.Snapshot, target string) 
 		if isOwned(literal(doc.Value["apiVersion"]), doc.Kind) {
 			out = append(out, doc)
 		}
+	}
+	if matchedActions != len(actions) {
+		return nil
 	}
 	return out
 }

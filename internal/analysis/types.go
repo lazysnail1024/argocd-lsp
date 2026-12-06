@@ -256,6 +256,7 @@ type (
 		Trace                                  io.Writer
 		Context                                context.Context
 		LocalPaths                             map[string]map[string]bool
+		ResolveLocalFile                       func(ctx context.Context, repoURL, targetRevision, sourcePath, relPath string) (string, bool)
 		ControlPlaneNamespace, ReferencePolicy string
 		Complete                               bool
 	}

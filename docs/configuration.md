@@ -84,8 +84,11 @@ deepest containing root as file owner.
 
 Repository mappings match the literal `repoURL` and `targetRevision` pair. Their
 paths must stay inside the workspace and name accessible local checkouts. Static
-source paths can then be checked locally. This does not establish that checkout
-bytes match a remote Git revision.
+source paths can then be checked locally, and `textDocument/definition` can jump
+directly from static `helm.valueFiles[]` and `helm.fileParameters[].path` entries
+(including the `/<subpath>` segment of multi-source `$<ref>/<subpath>` paths) to
+verified local regular files inside the mapped checkout. This does not establish
+that checkout bytes match a remote Git revision.
 
 ## Project bindings and edit authority
 

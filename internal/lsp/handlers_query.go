@@ -195,7 +195,17 @@ func readRequest(ctx context.Context, m message, latest completed, epoch uint64,
 		}
 		switch m.Method {
 		case "textDocument/definition":
-			answer = analysis.Definition(sc.documents, sc.options, uri, p.Position)
+			opts := sc.options
+			if opts.ResolveLocalFile == nil && latest.incremental == nil {
+				for _, in := range latest.inputs {
+					if in.Root == sc.root && len(in.Config.Repositories) > 0 {
+						cat := &workspace.Catalog{Input: in}
+						opts.ResolveLocalFile = cat.ResolveLocalFile
+						break
+					}
+				}
+			}
+			answer = analysis.Definition(sc.documents, opts, uri, p.Position)
 		case "textDocument/references":
 			if !sc.options.Complete {
 				return nil, -32801, "workspace discovery is incomplete; target uniqueness is unproved", false

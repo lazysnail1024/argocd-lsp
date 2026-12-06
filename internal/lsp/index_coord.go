@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -98,7 +99,7 @@ func newReadProof(m message, input completed, buffers map[string]buffer, roots [
 }
 
 func (proof *readProof) valid(current map[string]buffer, roots []string, override string, disk map[string]uint64) bool {
-	if (proof.engine != nil && !proof.engine.proofValid(proof)) || proof.override != override || (proof.engine == nil && proof.diskGeneration != disk[proof.root]) {
+	if (proof.engine != nil && !proof.engine.proofValid(proof)) || proof.override != override || ((proof.engine == nil || proof.diskLocal) && proof.diskGeneration != disk[proof.root]) {
 		return false
 	}
 	var resolver *workspace.PathResolver
@@ -1224,6 +1225,165 @@ func (s *workspaceIndex) enqueueReadyDomainLocked() bool {
 	return enqueued
 }
 
+const maxChartScanFiles = 10000
+
+type chartAppProjectScan struct {
+	docs         []analysis.Document
+	openFiles    []workspace.File
+	replacedURIs map[source.URI]bool
+	touchedDisk  bool
+}
+
+func excludedChartDir(name string) bool {
+	return name == ".git" || name == "node_modules" || name == "vendor" || name == ".argo-ls"
+}
+
+func (s *workspaceIndex) scanChartAppProjects(ctx context.Context, catalog *workspace.Catalog, target workspace.Target, selfPath, templatesDir string, buffers map[string]buffer, checkIndex bool) (chartAppProjectScan, error) {
+	var res chartAppProjectScan
+	openByPath := map[string]buffer{}
+	for u, b := range buffers {
+		bp := b.path
+		if bp == "" {
+			var err error
+			bp, err = workspace.PathFromURI(u)
+			if err != nil {
+				continue
+			}
+		}
+		if bp != selfPath && isYAMLPath(bp) && wt.PathWithin(templatesDir, bp) {
+			if st, err := os.Lstat(bp); err == nil && st.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			openByPath[bp] = b
+		}
+	}
+	var allPaths []string
+	seenPath := map[string]bool{}
+	visited := 0
+	walkErr := filepath.WalkDir(templatesDir, func(p string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if d.IsDir() {
+			if p != templatesDir && excludedChartDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		visited++
+		if visited > maxChartScanFiles {
+			return fs.SkipAll
+		}
+		if p == selfPath || !isYAMLPath(p) {
+			return nil
+		}
+		seenPath[p] = true
+		allPaths = append(allPaths, p)
+		return nil
+	})
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return res, ctxErr
+	}
+	if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
+		return res, nil
+	}
+	for bp := range openByPath {
+		if !seenPath[bp] {
+			seenPath[bp] = true
+			allPaths = append(allPaths, bp)
+		}
+	}
+	if len(allPaths) == 0 {
+		return res, nil
+	}
+	slices.Sort(allPaths)
+	var indexedClean map[string]bool
+	if checkIndex {
+		indexedClean = map[string]bool{}
+		if err := s.withQueryRLock(ctx, func() error {
+			if _, err := s.checkCatalog(catalog.Input.Root, catalog); err != nil {
+				return err
+			}
+			for _, p := range allPaths {
+				if _, isOpen := openByPath[p]; isOpen {
+					continue
+				}
+				if f := s.files[canonURI(p)]; fileOK(f) && f.root == catalog.Input.Root && f.target.Scope == target.Scope {
+					indexedClean[p] = true
+				}
+			}
+			return nil
+		}); err != nil {
+			return res, err
+		}
+	}
+	for _, p := range allPaths {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		if indexedClean[p] {
+			continue
+		}
+		b, isOpen := openByPath[p]
+		candTarget, included, selErr := catalog.Select(p, isOpen)
+		if selErr != nil || !included || candTarget.Scope != target.Scope {
+			continue
+		}
+		var text string
+		var candSnap source.Snapshot
+		if isOpen {
+			if res.replacedURIs == nil {
+				res.replacedURIs = map[source.URI]bool{}
+			}
+			res.replacedURIs[canonURI(p)] = true
+			if b.unavailable != "" {
+				continue
+			}
+			candSnap = b.snapshot
+			text = candSnap.Text()
+			res.openFiles = append(res.openFiles, workspace.File{Snapshot: candSnap, Path: p, Target: candTarget})
+		} else {
+			res.touchedDisk = true
+			var readErr error
+			text, readErr = workspace.ReadFile(ctx, p)
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
+			if readErr != nil {
+				continue
+			}
+		}
+		wt.Add(ctx, "chartProjectScanFiles", 1)
+		if !strings.Contains(text, "AppProject") {
+			continue
+		}
+		if !isOpen {
+			var snapErr error
+			candSnap, snapErr = source.New(canonURI(p), 1, text)
+			if snapErr != nil {
+				continue
+			}
+		}
+		docs := analysis.HelmSourceDocuments(ctx, candSnap, candTarget.Version)
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		for _, d := range docs {
+			if d.Kind == "AppProject" {
+				res.docs = append(res.docs, d)
+				wt.Add(ctx, "chartProjectScanHits", 1)
+			}
+		}
+	}
+	return res, nil
+}
+
 func (s *workspaceIndex) query(ctx context.Context, m message, latest, local completed, buffers map[string]buffer, roots []string, override string, epoch uint64) completed {
 	result := completed{epoch: epoch, editGeneration: latest.editGeneration, incremental: s}
 	uri := queryURI(m)
@@ -1231,9 +1391,55 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 		result.err = fmt.Errorf("invalid query params")
 		return result
 	}
-	localInput := func() completed {
+	localInput := func(docPath string) completed {
 		res := analyze(ctx, epoch, roots, buffers, override, local, true, uri, s.schemas)
 		res.editGeneration = latest.editGeneration
+		if m.Method == "textDocument/definition" && res.err == nil && docPath != "" {
+			if params, ok := parseParams(m.Params); ok {
+				for _, in := range res.inputs {
+					for _, snap := range in.Skipped {
+						if string(snap.URI()) != uri {
+							continue
+						}
+						cat := &workspace.Catalog{Input: in}
+						tgt, inc, selErr := cat.Select(docPath, true)
+						if selErr != nil || !inc {
+							continue
+						}
+						docs := analysis.HelmSourceDocuments(ctx, snap, tgt.Version)
+						scFiles := []workspace.File{{Snapshot: snap, Target: tgt, Output: true, Path: docPath}}
+						if _, onProject := analysis.ProjectDefinitionTarget(docs, uri, params.Position); onProject {
+							if _, tplDir, inChart := workspace.FindChartTemplates(in.Root, docPath); inChart {
+								scan, scanErr := s.scanChartAppProjects(ctx, cat, tgt, docPath, tplDir, buffers, false)
+								if scanErr != nil {
+									res.err = scanErr
+									return res
+								}
+								docs = append(docs, scan.docs...)
+								scFiles = append(scFiles, scan.openFiles...)
+							}
+						}
+						var resolveLocal func(context.Context, string, string, string, string) (string, bool)
+						if len(in.Config.Repositories) > 0 {
+							resolveLocal = cat.ResolveLocalFile
+						}
+						res.scopes = append(res.scopes, scopeResult{
+							root:      in.Root,
+							scope:     tgt.Scope,
+							files:     scFiles,
+							documents: docs,
+							options: analysis.DomainOptions{
+								Context:               ctx,
+								ResolveLocalFile:      resolveLocal,
+								ControlPlaneNamespace: in.Config.ControlPlaneNamespace,
+								ReferencePolicy:       in.Config.ReferencePolicy,
+							},
+						})
+						return res
+					}
+				}
+			}
+		}
 		return res
 	}
 	var path string
@@ -1252,7 +1458,7 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 	}
 	old, catalog, complete := s.lookupPath(path)
 	if catalog == nil || (override != "" && slices.ContainsFunc(catalog.Input.Targets, func(t workspace.Target) bool { return t.Version != override })) {
-		return localInput()
+		return localInput(path)
 	}
 	cfgPathTarget := configFile(catalog.Input.Root)
 	for sp, b := range buffers {
@@ -1261,7 +1467,7 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 			cfgPath, _ = workspace.PathFromURI(sp)
 		}
 		if cfgPath == cfgPathTarget && (b.unavailable != "" || len(catalog.Input.Targets) == 0 || catalog.Input.Targets[0].ConfigHash != sha256Text(b.snapshot.Text())) {
-			return localInput()
+			return localInput(path)
 		}
 	}
 	if filepath.Base(path) == ".argocd-ls.yaml" {
@@ -1342,11 +1548,30 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 			return result
 		}
 	}
+	isDef := m.Method == "textDocument/definition"
+	defParams, hasDefParams := rpcParams{}, false
+	if isDef {
+		defParams, hasDefParams = parseParams(m.Params)
+	}
 	recovered := false
-	if p, ok := parseParams(m.Params); m.Method == "textDocument/definition" && checked.Incomplete && !skipped && ok {
-		if rec := analysis.RecoverProjectUse(ctx, snapshot, file.Target.Version, p.Position); rec != nil {
+	if isDef && checked.Incomplete && !skipped && hasDefParams {
+		if rec := analysis.RecoverProjectUse(ctx, snapshot, file.Target.Version, defParams.Position); rec != nil {
 			checked.Documents = append(slices.Clone(checked.Documents), *rec)
 			recovered = true
+		}
+	}
+	var chartScan chartAppProjectScan
+	templatesDir := ""
+	if isDef && hasDefParams {
+		if _, onProject := analysis.ProjectDefinitionTarget(checked.Documents, string(snapshot.URI()), defParams.Position); onProject {
+			if _, tplDir, inChart := workspace.FindChartTemplates(catalog.Input.Root, path); inChart {
+				templatesDir = tplDir
+				chartScan, err = s.scanChartAppProjects(ctx, catalog, file.Target, path, tplDir, buffers, true)
+				if err != nil {
+					result.err = err
+					return result
+				}
+			}
 		}
 	}
 	if m.Method == "textDocument/hover" || m.Method == "textDocument/documentSymbol" {
@@ -1428,6 +1653,10 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 	}
 	var documents []analysis.Document
 	var proof *readProof
+	var docPaths map[source.URI]string
+	if templatesDir != "" {
+		docPaths = map[source.URI]string{}
+	}
 	files := []workspace.File{file}
 	if err := s.withQueryRLock(ctx, func() error {
 		root, err := s.checkCatalog(selected.root, catalog)
@@ -1446,6 +1675,7 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 			scope:             indexScope(selected.root, selected.target.Scope),
 			scopeName:         selected.target.Scope,
 			complete:          complete,
+			diskLocal:         chartScan.touchedDisk,
 			hashes:            map[source.URI][32]byte{},
 			candidates:        map[index.Key][]index.Definition{},
 			uses:              map[index.Key][]index.Use{},
@@ -1470,6 +1700,12 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 			}
 			if rel := s.files[dURI]; rel != nil {
 				seen[dURI] = true
+				if chartScan.replacedURIs[dURI] {
+					continue
+				}
+				if docPaths != nil {
+					docPaths[dURI] = rel.path
+				}
 				proof.hashes[dURI], files = rel.hash, append(files, workspace.File{Snapshot: doc.Snapshot, Path: rel.path, Target: rel.target})
 				continue
 			}
@@ -1479,7 +1715,13 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 			p, _ := resolver.PathFromURI(string(dURI))
 			if canonical := canonURI(p); !seen[canonical] {
 				seen[canonical] = true
+				if chartScan.replacedURIs[canonical] {
+					continue
+				}
 				if rel := s.files[canonical]; rel != nil {
+					if docPaths != nil {
+						docPaths[dURI] = rel.path
+					}
 					proof.hashes[canonical], files = rel.hash, append(files, workspace.File{Snapshot: doc.Snapshot, Path: rel.path, Target: rel.target})
 				}
 			}
@@ -1489,13 +1731,52 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 		result.err = err
 		return result
 	}
-	kept := slices.Clone(checked.Documents)
-	for _, doc := range documents {
-		if doc.Snapshot.URI() != snapshot.URI() {
-			kept = append(kept, doc)
-		}
+	if len(chartScan.openFiles) > 0 {
+		files = append(files, chartScan.openFiles...)
 	}
-	paths, err := catalog.LocalPaths(ctx, summary.Repositories)
+	kept := slices.Clone(checked.Documents)
+	if len(chartScan.docs) > 0 {
+		kept = append(kept, chartScan.docs...)
+	}
+	var wsFactsDocs []analysis.Document
+	for _, doc := range documents {
+		dURI := doc.Snapshot.URI()
+		if dURI == snapshot.URI() {
+			continue
+		}
+		if len(chartScan.replacedURIs) > 0 {
+			if chartScan.replacedURIs[dURI] {
+				continue
+			}
+			if p, e := workspace.PathFromURI(string(dURI)); e == nil && chartScan.replacedURIs[canonURI(p)] {
+				continue
+			}
+		}
+		if templatesDir != "" {
+			if p := docPaths[dURI]; p != "" && wt.PathWithin(templatesDir, p) {
+				kept = append(kept, doc)
+				continue
+			}
+			wsFactsDocs = append(wsFactsDocs, doc)
+			continue
+		}
+		kept = append(kept, doc)
+	}
+	if len(wsFactsDocs) > 0 {
+		kept = append(kept, wsFactsDocs...)
+	}
+	var paths map[string]map[string]bool
+	var resolveLocalFile func(context.Context, string, string, string, string) (string, bool)
+	if isDef {
+		if len(catalog.Input.Config.Repositories) > 0 {
+			resolveLocalFile = func(rctx context.Context, repoURL, targetRevision, sourcePath, relPath string) (string, bool) {
+				proof.diskLocal = true
+				return catalog.ResolveLocalFile(rctx, repoURL, targetRevision, sourcePath, relPath)
+			}
+		}
+	} else {
+		paths, err = catalog.LocalPaths(ctx, summary.Repositories)
+	}
 	complete = complete && err == nil && !checked.Incomplete
 	proof.complete, result.queryProof, result.inputs = complete, proof, []workspace.Input{catalog.Input}
 	result.scopes = []scopeResult{{
@@ -1508,6 +1789,7 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 			Context:               ctx,
 			Complete:              complete,
 			LocalPaths:            paths,
+			ResolveLocalFile:      resolveLocalFile,
 			ControlPlaneNamespace: catalog.Input.Config.ControlPlaneNamespace,
 			ReferencePolicy:       catalog.Input.Config.ReferencePolicy,
 		},

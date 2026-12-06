@@ -17,6 +17,18 @@ func appSet(doc Document) (Document, []Diagnostic) {
 	spec := specObj(doc)
 	goTemplate, _ := spec["goTemplate"].(bool)
 	diags, unknown := []Diagnostic{}, map[string]bool{}
+	if len(doc.UnknownPaths) > 0 {
+		for u, isUnknown := range doc.UnknownPaths {
+			if !isUnknown {
+				continue
+			}
+			if u == "" || u == "spec" || u == "spec/template" {
+				unknown[""] = true
+			} else if rest, ok := strings.CutPrefix(u, "spec/template/"); ok {
+				unknown[rest] = true
+			}
+		}
+	}
 	pathBuf := make([]string, 2, 16)
 	pathBuf[0], pathBuf[1] = "spec", "template"
 	var walk func(any) any
