@@ -47,7 +47,7 @@ the pinned native release becomes available.
 ## Precompiled Zed installation
 
 The quickest route is the one-command Linux/macOS or Windows installer in the
-root README. Close Zed first and restart it afterwards. Re-running the installer
+[`lazysnail1024/zed-argocd` README](https://github.com/lazysnail1024/zed-argocd#installation). Close Zed first and restart it afterwards. Re-running the installer
 upgrades the adapter without touching Zed's downloaded native LSP cache.
 
 The installer selects Zed's documented `extensions/installed` directory for the
@@ -84,7 +84,7 @@ Zed GUI session. GUI activation remains a separate manual acceptance step.
 
 The portable ZIP contains `argocd-lsp/extension.toml`, `extension.wasm`, snippets and
 licenses. With Zed closed, place that folder below its `extensions/installed`
-directory as shown in the root README. This matches Zed's installed extension
+directory. This matches Zed's installed extension
 layout. Preserve an older folder before replacement; remove this folder while
 Zed is closed to uninstall the manual alpha.
 

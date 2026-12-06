@@ -123,7 +123,7 @@ coverage and behavioral scenario IDs when new evidence warrants it.
 
 Coverage means collected CRDs, editor schema queries and implemented local static checks. It does not establish controller execution, Kubernetes admission, remote rendering, dynamic ApplicationSet expression evaluation or complete runtime policy behavior. Reports retain unknown behavior through diagnostics and `notEvaluated` entries.
 
-`semanticsVerified` is a readiness field for the local verification contract. It does not mean every controller behavior was reproduced for every release. The controller-source domain matrix and the catalog-wide CRD/query matrix are separate checks. Workspace completeness and edit authority remain subject to the [capability limits](../README.md#capabilities-in-the-current-source).
+`semanticsVerified` is a readiness field for the local verification contract. It does not mean every controller behavior was reproduced for every release. The controller-source domain matrix and the catalog-wide CRD/query matrix are separate checks. Workspace completeness and edit authority remain subject to the [capability limits](../README.md#capabilities).
 
 ## Updating the catalog
 

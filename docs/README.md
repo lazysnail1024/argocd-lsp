@@ -4,7 +4,7 @@ Installation and release instructions describe published artifacts. Development 
 
 | Topic | Documentation |
 | --- | --- |
-| Install, upgrade and get started | [Project README](../README.md) |
+| Product overview, capabilities and CLI commands | [Project README](../README.md) |
 | Build, lint and run tests | [Development](../DEVELOPMENT.md) |
 | Opt-in actual-work counters, queue/cancellation timing and performance gates | [Performance measurement](performance.md) |
 | Automatic targets, explicit configuration and reference policy | [Configuration](configuration.md) |
