@@ -1,0 +1,11 @@
+{
+  "auto-lint-repo": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./lint-stop.sh",
+        "timeout": 30
+      }
+    ]
+  }
+}
