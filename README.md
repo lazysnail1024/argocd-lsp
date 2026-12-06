@@ -1,187 +1,118 @@
-# Argo CD language server
+# argocd-lsp
 
-Local YAML diagnostics, completion, hover, navigation and safe edits for Argo CD.
-The Go language server works independently; the Zed extension is a thin adapter.
+[![Native LSP acceptance](https://github.com/lazysnail1024/argocd-lsp/actions/workflows/native.yml/badge.svg)](https://github.com/lazysnail1024/argocd-lsp/actions/workflows/native.yml)
+[![Release](https://img.shields.io/github/v/release/lazysnail1024/argocd-lsp?include_prereleases)](https://github.com/lazysnail1024/argocd-lsp/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Alpha `0.0.1-alpha.7`:** default support covers **2.0.0-3.6.1**, including stable patch releases.
-No project configuration or target version is needed. Current-file diagnostics
-remain available when a large, multi-repository workspace scan is incomplete.
+Offline Language Server Protocol (LSP) server and static-analysis CLI for **Argo CD** (`argocd-ls`).
 
-## Install in Zed
+Provides local YAML diagnostics, schema-aware completion, hover documentation, cross-file navigation, safe refactoring, version compatibility explanations, and explicit Helm chart validation for Argo CD `Application`, `AppProject`, and `ApplicationSet` manifests—with zero cluster access required.
 
-Close Zed, then run one command:
+> **Using Zed?** Install the precompiled Zed extension from [`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd).
 
-Linux / macOS:
+## Showcase: What `argocd-ls` Catches
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/lazysnail1024/zed-argocd/main/install.sh | sh
-```
-
-Windows (PowerShell):
-
-```powershell
-irm https://raw.githubusercontent.com/lazysnail1024/zed-argocd/main/install.ps1 | iex
-```
-
-Restart Zed and open a project containing Argo CD YAML. **Run the same command to
-upgrade.** The installer verifies the release ZIP against `SHA256SUMS`, preserves
-one previous installation for rollback, and leaves Zed's native-server cache alone.
-The standalone Zed extension and its installer scripts live in
-[`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd).
-
-This precompiled package needs **no Rust or Go installation**. The native download
-supports Linux amd64/arm64, macOS amd64/arm64 and Windows amd64. This is a manual
-alpha installation; the extension is not yet in the Zed extension store.
-
-If using a native server installed separately via `serverPath` or PATH, update it
-independently. [Rollback, manual/offline installation and troubleshooting](docs/distribution.md).
-
-## Try it
-
-Save this as `example.yaml`:
+Given an `Application` that mixes a removed `source.ksonnet` block with a newer `syncPolicy.automated.enabled` field and references an unbound project:
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: example
+  name: guestbook
+  namespace: argocd
 spec:
-  project: default
+  project: missing-proj
   source:
     repoURL: https://github.com/argoproj/argocd-example-apps.git
     path: guestbook
+    ksonnet:
+      environment: prod
   destination:
     server: https://kubernetes.default.svc
     namespace: guestbook
+  syncPolicy:
+    automated:
+      enabled: true
 ```
 
-Hover a field or request completion inside `spec`. Change
-`project: default` to
-`project: 123` to check diagnostics, then restore it.
+Running `argocd-ls check --root . --format human` reports:
 
-The default compatibility mode accepts content supported by a version in the
-window. It does not guess your cluster version. An existing explicit `targetVersion`
-still requests strict checking; remove that key to restore automatic compatibility.
-[Version behavior and advanced configuration](docs/configuration.md).
+```text
+Files analyzed: 1; resources analyzed: 1; analysis complete.
+file:///.../app.yaml:12:7: error [SCHEMA_VERSION_COMBINATION] This field combination is not declared by any supported Argo CD release
+file:///.../app.yaml:7:12: info [CD_PROJECT_NAMESPACE_UNBOUND] Local project candidates are available for navigation; project policy and reverse references require an explicit controlPlaneNamespace in .argocd-ls.yaml
+```
 
-## Capabilities in the current source
+Want to know which Argo CD releases accept a manifest under modeled schema and local rules?
 
-The table describes the checked-out implementation. The fixed alpha download
-above does not automatically acquire changes merged into the source repository.
+```sh
+argocd-ls explain-compatibility --root . --file app.yaml
+```
 
-| Capability | Supported behavior and boundary |
+## Capabilities
+
+| Area | What Is Supported |
 | --- | --- |
-| Identify | Recognizes Argo CD `Application`, `AppProject` and `ApplicationSet`, including effective YAML alias/merge values; unrelated CRDs stay outside Argo CD rules. |
-| Understand | Embedded CRD schemas, automatic or exact release selection, field/enum completion, hover and static domain constraints. Dynamic ApplicationSet expressions remain unknown where they cannot be evaluated safely. |
-| Relate | Resolves configured-scope AppProject bindings, Application multi-source references and supported static ApplicationSet variants. Namespace, workspace ownership and exclusion rules remain explicit. |
-| Navigate | Project definitions return local namespace-labelled candidates without configuration; an explicit control-plane namespace still filters candidates. Definitions include physical generator list templates and their `$values` uses. References and policy require authoritative bindings. Document symbols and bounded workspace symbol search. Available symbols can appear during discovery; a partial result does not prove that a missing resource is absent. |
-| Modify | Versioned field/enum fixes, Project replacement and configuration actions; private source-ref rename updates its Helm uses. Cross-file AppProject rename requires a complete closed scope, an explicit control-plane namespace, unique exact bindings and all affected files open at accepted versions. |
-| Report | Current-buffer diagnostics are independent of background discovery. Source revisions and dependency proofs reject stale answers and edits. |
-| Scale | Persistent compact facts, prioritized file work and bounded foreground workers. Four light reads and one heavy operation may run at once; discovery, input or result limits remain visible rather than being treated as complete analysis. |
+| **Offline CRD Catalog** | **370 bundled Argo CD releases (`2.0.0` - `3.6.1`)** for `Application`, `AppProject`, and `ApplicationSet`. Default `auto` mode validates each resource against complete supported releases rather than a permissive union; exact `targetVersion` pinning is optional. |
+| **Static Domain Rules** | Application/AppProject consistency checks, multi-source `ref` / `$values` validation, supported static `ApplicationSet` variants, explicitly mapped local repository checks, and YAML alias/merge provenance tracking. |
+| **Editor Intelligence** | Compiled-schema field & enum completion, hover docs, document symbols, bounded workspace symbol search, local namespace-labelled `AppProject` definition candidates, and `$values` reference navigation. |
+| **Safe Edits & Rename** | Versioned Quick Fixes for field typos, enum values, project targets, and version pins; private multi-source `ref` rename; verified cross-file `AppProject` rename (requires closed complete scope, explicit `controlPlaneNamespace`, unique exact bindings, and versioned open buffers). |
+| **Analysis & Compatibility Explanations** | Read-only `argocd/analysisStatus` (buffer, owning root/scope, indexing phase, document vs workspace completeness, typed rename refusal reasons) and whole-resource `explain-compatibility` candidate reports. |
+| **Responsive Multi-Repo Indexing** | Current-buffer diagnostics never wait on full parent-directory scans. Bounded foreground lanes (4 light / 1 heavy), resumable scanning, and compact summary facts keep large multi-repository workspaces responsive. |
 
-The toolkit source dependency supplies text snapshots, YAML values and origins,
-schema queries, bounded indexing and workspace primitives. Argo CD resource
-semantics, configuration, scheduling and LSP delivery remain in this server.
-[Shared toolkit API contract](contracts/toolkit-design-6.md).
+## Helm Sources and Explicit Rendering
 
-## Standalone CLI / other editors
+- **Conservative source navigation:** Plain YAML inside charts receives full analysis. Raw Helm templates support static literal navigation for project and source-reference fields when surrounding YAML structure is static; control flow (`if`/`range`), includes, and dynamic keys safely withhold navigation instead of guessing.
+- **Explicit chart rendering (Helm 3 & 4):** Never triggered implicitly on open or save. Run `argocd-ls render-check` or invoke **Render chart and check Argo CD (saved files)** from your editor's code actions (with optional named `renderProfiles` in `.argocd-ls.yaml` `schemaVersion: 2`). Generated artifacts are tracked in a verified user cache inspected/cleaned with `argocd-ls render-cache`.
 
-Download your platform archive from the [LSP alpha release](https://github.com/lazysnail1024/argocd-lsp/releases/tag/v0.0.1-alpha.7),
-extract it, and run:
+## CLI Commands & Configuration
 
-```sh
-argocd-ls check --root . --format json
-argocd-ls serve --stdio
+| Command | Purpose |
+| --- | --- |
+| `argocd-ls serve --stdio` | Start the JSON-RPC 2.0 LSP server over stdio |
+| `argocd-ls check [--root DIR] [--format human\|json]` | Run offline schema and static domain diagnostics |
+| `argocd-ls explain-compatibility --root DIR --file FILE` | List compatible Argo CD release candidates and exclusion reasons |
+| `argocd-ls explain-config [--root DIR] [--file FILE]` | Inspect effective `.argocd-ls.yaml`, root/scope ownership, and targets |
+| `argocd-ls render-check [--profile NAME] [--format json]` | Explicitly render a Helm chart and validate generated YAML |
+| `argocd-ls render-cache [--remove DIR]` | List or safely remove verified generated render directories |
+| `argocd-ls version --json` | Print server version, source commit, catalog hash, and supported releases |
+
+Optional project configuration (`.argocd-ls.yaml`):
+
+```yaml
+schemaVersion: 2
+targetVersion: "auto" # or an exact release such as "3.4.13"
+controlPlaneNamespace: argocd
+referencePolicy: closed
+scopes:
+  - name: platform
+    include: ["apps/**", "projects/**"]
 ```
 
-## Explain the current analysis
+## Scope & Non-Goals
 
-In Zed, select **editor: toggle code actions → Explain current Argo CD analysis**.
-The explanation identifies the current editor buffer, actual owning root and
-scope, target/configuration identity, indexing phase, and separate document and
-workspace completeness. A completed document check does not imply a completed
-workspace reference search or permission to rename across files.
+- **100% local and offline:** never connects to a Kubernetes cluster, never queries Argo CD APIs, and never executes controllers or dynamic `ApplicationSet` generators.
+- **Explicit safety boundaries:** alias-derived, merged, or ambiguous YAML origins never receive guessed edits; partial workspace discovery never claims absence or cross-file rename safety.
 
-Rename refusals include a stable reason and a next step, such as opening an
-affected file, resolving an ambiguous binding, or reviewing an unknown
-control-plane namespace. An unknown reference count is not reported as zero.
-Explanations do not change configuration or source text. See the
-[status interface and refusal codes](docs/configuration.md#analysis-explanations)
-for client integration and the difference from disk-based `explain-config`.
+## Ecosystem
 
-## Explain compatibility candidates
+| Repository | Role |
+| --- | --- |
+| [`lazysnail1024/argocd-lsp`](https://github.com/lazysnail1024/argocd-lsp) | Standalone Go language server & CLI for Argo CD (this repo) |
+| [`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd) | Precompiled Zed editor extension & installer for Argo CD |
+| [`lazysnail1024/argo-workflows-lsp`](https://github.com/lazysnail1024/argo-workflows-lsp) | Standalone Go language server & CLI for Argo Workflows |
+| [`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows) | Precompiled Zed editor extension & installer for Argo Workflows |
+| [`lazysnail1024/k8s-crd-toolkit`](https://github.com/lazysnail1024/k8s-crd-toolkit) | Shared Go core library (snapshots, YAML CST/projection, schema queries, index) |
 
-Choose **Explain Argo CD compatibility candidates** from the code actions, or run:
+## Documentation & Development
 
-```sh
-argocd-ls explain-compatibility --root . --file applications/example.yaml
-```
+- [Configuration & `.argocd-ls.yaml`](docs/configuration.md)
+- [Multi-version support & compatibility explanations](docs/multi-version-support.md)
+- [Zed multi-root workspaces](docs/zed-workspaces.md)
+- [Performance & work tracing (`ARGOCD_LS_TRACE=1`)](docs/performance.md)
+- [Distribution, releases & troubleshooting](docs/distribution.md)
+- [Contributor build, lint & test guide](DEVELOPMENT.md) · [Documentation index](docs/README.md) · [Pinned toolkit contract](contracts/toolkit-design-6.md)
 
-The read-only explanation reports **candidates under modeled static constraints**
-for each resource in the file: whole-resource Schema candidates, candidates under
-the implemented local rules, their intersection, exclusion reasons and unknown
-areas. The editor uses the accepted unsaved buffer; the CLI reads disk. It does
-not select a deployment target or change ordinary `check`, `auto` or exact-pin
-validation results. A nonempty candidate set does not prove controller or
-admission compatibility. [Candidate meaning and source evidence](docs/multi-version-support.md#explicit-compatibility-explanation).
+## License
 
-## Helm sources and explicit rendering
-
-Plain YAML inside a chart receives normal analysis. For Helm sources, literal
-project and source-reference fields can navigate when the surrounding YAML
-structure is static. Dynamic scalar values remain unknown. Structural template
-control flow, includes, dynamic keys and unsafe source projections return no
-navigation results; source navigation never claims rendered validation or offers
-semantic edits. Escaped ApplicationSet tags can coexist with static neighbors.
-
-In Zed, open the command palette, choose **editor: toggle code actions**, then
-**Render chart and check Argo CD (saved files)** on an owned chart document. It uses Helm from `PATH`, finds the nearest ancestor
-`Chart.yaml`, renders with the chart's default values, and opens generated YAML.
-With `schemaVersion: 2`, matching `renderProfiles` add explicit named profile
-actions with ordered values files. See [profiles and retained artifacts](docs/configuration.md#render-profiles-and-artifacts).
-Save all open chart/configuration buffers first. The action runs only when
-selected; collecting actions, opening a file and saving never render a chart.
-The result message includes a durable `report.json` path beside generated YAML.
-
-For Helm language mode, install Zed's Helm extension and add a one-time global
-language configuration. Use globs restricted to your actual chart paths:
-
-```json
-{
-  "file_types": { "Helm": ["**/charts/my-chart/templates/**/*.yaml"] },
-  "languages": {
-    "Helm": { "language_servers": ["helm", "argocd-ls", "..."] }
-  }
-}
-```
-
-Adapt the chart name/path to your repository. Avoid a generic `**/templates/**`
-association, which also matches ordinary resource directories. If both Argo
-extensions are installed, add `"argo-workflows-ls"` to that server list. No
-`.zed/tasks.json` is required. Opening a common parent directory lets the server
-index multiple Git repositories beneath it. The server indexes the roots supplied
-by the editor; worktrees hosted by separate server processes keep separate indexes.
-See [Zed workspaces and multiple repositories](docs/zed-workspaces.md) for parent
-configuration, actual root/scope explanations and the pinned host's sharing and
-request-routing boundaries.
-
-The same operation is available from a chart directory, or for a selected file:
-
-```sh
-argocd-ls render-check --format json
-argocd-ls render-check --root . --file chart/templates/app.yaml --format json
-argocd-ls render-check --root . --profile dev --format json
-argocd-ls render-cache
-```
-
-Helm 3 and 4 are accepted. `--chart`, `--helm-binary`, `--values`, `--output`,
-`--release-name`, `--namespace`, `--kube-version` and `--api-version` remain explicit
-overrides for the default operation. Profiles reject conflicting overrides.
-Automatic output is retained in the owned user cache; `render-cache` lists it and
-`render-cache --remove DIRECTORY` removes one verified entry explicitly. Custom
-outputs remain user-owned. Rendered diagnostic locations refer to generated YAML.
-
-Analysis is local: it does not access a cluster, execute controllers or render Helm
-implicitly. The alpha includes automated CLI/LSP and package checks; real Zed GUI
-acceptance is recorded separately. [Documentation](docs/README.md) ·
-[Development](DEVELOPMENT.md) · [MIT license](LICENSE)
+[MIT](LICENSE). Embedded CRD schemas and Go dependencies retain their upstream licenses.
