@@ -493,6 +493,35 @@ func IsHelmTemplate(root, file string, snapshot source.Snapshot) bool {
 	return false
 }
 
+// FindChartTemplates locates the enclosing Helm chart and its templates
+// directory when file resides inside a valid chart templates tree within root.
+// Returns false without touching the filesystem if file has no templates
+// ancestor within root, and skips symlinked Chart.yaml or templates dirs.
+func FindChartTemplates(root, file string) (chartDir, templatesDir string, ok bool) {
+	if root == "" || file == "" || !wt.PathWithin(root, file) {
+		return "", "", false
+	}
+	for d, more := filepath.Dir(file), true; more && wt.PathWithin(root, d); d, more = filepath.Dir(d), d != root {
+		if filepath.Base(d) != "templates" {
+			continue
+		}
+		parent := filepath.Dir(d)
+		if parent == d || !wt.PathWithin(root, parent) {
+			continue
+		}
+		chartInfo, err := os.Lstat(filepath.Join(parent, "Chart.yaml"))
+		if err != nil || !chartInfo.Mode().IsRegular() {
+			continue
+		}
+		tplInfo, err := os.Lstat(d)
+		if err != nil || !tplInfo.IsDir() || tplInfo.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		return parent, d, true
+	}
+	return "", "", false
+}
+
 func FileURI(p string) string {
 	s := filepath.ToSlash(p)
 	if filepath.Separator == '\\' && len(s) >= 3 && s[1:3] == ":/" && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) {
@@ -702,6 +731,79 @@ func (c *Catalog) LocalPaths(ctx context.Context, refs []analysis.RepositoryRefe
 		}
 	}
 	return result, nil
+}
+
+func isSafeStaticRelPath(p string) bool {
+	return p != "" &&
+		!strings.Contains(p, "{{") &&
+		!strings.Contains(p, "://") &&
+		!strings.ContainsAny(p, "\x00\r\n\\") &&
+		!strings.HasPrefix(p, "/") &&
+		!filepath.IsAbs(p) &&
+		filepath.VolumeName(p) == ""
+}
+
+// ResolveLocalFile resolves a single static relative file inside an explicitly
+// configured repository mapping in O(1) without directory traversal or reading
+// target file contents.
+func (c *Catalog) ResolveLocalFile(ctx context.Context, repoURL, targetRevision, sourcePath, relPath string) (string, bool) {
+	if c == nil || len(c.Input.Config.Repositories) == 0 || repoURL == "" || !isSafeStaticRelPath(relPath) {
+		return "", false
+	}
+	if sourcePath != "" && !isSafeStaticRelPath(sourcePath) {
+		return "", false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return "", false
+	}
+	var matched *Repository
+	for i := range c.Input.Config.Repositories {
+		repo := &c.Input.Config.Repositories[i]
+		if repo.RepoURL == repoURL && repo.TargetRevision == targetRevision {
+			if matched != nil {
+				return "", false
+			}
+			matched = repo
+		}
+	}
+	if matched == nil || matched.Path == "" || filepath.IsAbs(matched.Path) {
+		return "", false
+	}
+	root := c.Input.Root
+	joinedBase := filepath.Join(root, matched.Path)
+	if !wt.PathWithin(root, joinedBase) {
+		return "", false
+	}
+	base, err := filepath.EvalSymlinks(joinedBase)
+	if err != nil || !wt.PathWithin(root, base) {
+		return "", false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return "", false
+	}
+	var candidate string
+	if sourcePath != "" {
+		srcDir := filepath.Join(base, filepath.FromSlash(sourcePath))
+		if !wt.PathWithin(base, srcDir) {
+			return "", false
+		}
+		candidate = filepath.Join(srcDir, filepath.FromSlash(relPath))
+	} else {
+		candidate = filepath.Join(base, filepath.FromSlash(relPath))
+	}
+	if !wt.PathWithin(base, candidate) {
+		return "", false
+	}
+	wt.Add(ctx, "localValueLookups", 1)
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil || !wt.PathWithin(root, resolved) || !wt.PathWithin(base, resolved) {
+		return "", false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
+		return "", false
+	}
+	return FileURI(resolved), true
 }
 
 func (c *Catalog) File(snapshot source.Snapshot, canonical string, opened bool) (File, bool, bool, error) {

@@ -4,7 +4,7 @@
 
 | Component | Repository & Tag | Download |
 | --- | --- | --- |
-| Native LSP / CLI | `lazysnail1024/argocd-lsp` (`v0.0.1-alpha.8`) | Platform executable and archive, source/build records, `SHA256SUMS` |
+| Native LSP / CLI | `lazysnail1024/argocd-lsp` (`v0.0.1-alpha.9`) | Platform executable and archive, source/build records, `SHA256SUMS` |
 | Zed adapter | `lazysnail1024/zed-argocd` (`v<version>`) | `zed-argocd-<version>.zip`, adapter record, `SHA256SUMS` |
 
 Both are GitHub **prereleases** before the first `0.0.1`. The adapter uses its
@@ -12,13 +12,12 @@ explicit `native-server-version` pin and direct release URL; it never relies on
 GitHub's latest-stable-release endpoint. Published versions are not overwritten.
 Corrections receive a new alpha number.
 
-The alpha.8 native release upgrades the shared `k8s-crd-toolkit` dependency to
-`v0.0.1-alpha.5` (`toolkit-design-8`), adopts upstream `schemacompile` caching
-and lower-allocation multi-branch `auto` queries, refactors the Go server and
-CLI into domain modules with explicit error handling, and adds optional `slog`
-logging, loopback `pprof` diagnostics, and `.argocd-ls.yaml` deprecation
-notices while retaining configuration-free navigation, static Helm-source
-analysis and explicit chart rendering. Its compatibility window is 2.0.0-3.6.1; see the
+The alpha.9 native release enhances read-only `textDocument/definition`
+navigation with relaxed single-line scalar Helm template projection, on-demand
+chart-local `AppProject` template lookup, and strict `O(1)` local `values`
+file jumps via explicit `.argocd-ls.yaml` `repositories` mappings, while
+retaining configuration-free navigation, static Helm-source safety boundaries,
+and explicit chart rendering. Its compatibility window is 2.0.0-3.6.1; see the
 [native release notes](native-release-notes.md).
 The checked-out source and [development instructions](../DEVELOPMENT.md) can include later changes.
 An unchanged `VERSION` or adapter pin does not put those changes into an existing
@@ -139,7 +138,7 @@ Use a Windows absolute path and `.exe` suffix on Windows. Restore execute bits
 with `chmod +x argocd-ls` after ZIP extraction on POSIX systems when necessary.
 Existing custom `serverPath` or PATH installations retain priority on upgrades.
 When upgrading from older alpha versions, replace those separately installed
-executables with the alpha.8 native release as well. Managed downloads use the
+executables with the alpha.9 native release as well. Managed downloads use the
 adapter's pinned native release automatically and preserve the older cache.
 
 ## Troubleshooting and acceptance boundary
