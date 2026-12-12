@@ -58,6 +58,7 @@ type Server struct {
 	renderBusy bool
 
 	buffers      map[string]buffer
+	maxRev       source.Revision
 	workEvents   workspaceEvents
 	diskGen      map[string]uint64
 	roots        []string
@@ -370,6 +371,7 @@ func (s *Server) launch(inputChanged bool) {
 }
 
 func (s *Server) acceptBuffer(uri, text string, minRev source.Revision) (source.Snapshot, error) {
+	floor := max(minRev, s.maxRev)
 	var snap source.Snapshot
 	var err error
 	if old, open := s.ws.documents.Snapshot(source.URI(uri)); open {
@@ -377,8 +379,11 @@ func (s *Server) acceptBuffer(uri, text string, minRev source.Revision) (source.
 	} else {
 		snap, err = s.ws.documents.Open(source.URI(uri), text)
 	}
-	for err == nil && snap.Revision() <= minRev {
+	for err == nil && snap.Revision() <= floor {
 		snap, err = s.ws.documents.Change(source.URI(uri), snap.Revision(), nil)
+	}
+	if err == nil && snap.Revision() > s.maxRev {
+		s.maxRev = snap.Revision()
 	}
 	return snap, err
 }
@@ -407,13 +412,21 @@ func (s *Server) fitsBuffer(uri string, size int) bool {
 	return size >= 0 && size <= workspace.MaxFileText && size <= workspace.MaxRetainedText-(s.ws.documents.OpenBytes()-len(old.Text()))
 }
 
-func (s *Server) refuseBuffer(uri string, version int, rev source.Revision, reason string) {
+func (s *Server) refuseBuffer(uri string, version int, minRev source.Revision, reason string) {
+	floor := max(minRev, s.maxRev)
 	s.ws.documents.Close(source.URI(uri))
+	rev := floor + 1
 	if snap, err := s.ws.documents.Open(source.URI(uri), ""); err == nil {
+		for err == nil && snap.Revision() <= floor {
+			snap, err = s.ws.documents.Change(source.URI(uri), snap.Revision(), nil)
+		}
 		s.ws.documents.Close(source.URI(uri))
-		if snap.Revision() > rev {
+		if err == nil && snap.Revision() > floor {
 			rev = snap.Revision()
 		}
+	}
+	if rev > s.maxRev {
+		s.maxRev = rev
 	}
 	p, _ := workspace.PathFromURI(uri)
 	s.buffers[uri] = buffer{uri: uri, path: p, version: version, revision: rev, unavailable: reason}
@@ -481,15 +494,36 @@ func (s *Server) startAnalysis() {
 }
 
 func (s *Server) handleRenderResponse(r renderResponse) {
-	s.renderBusy = false
 	req, ok := s.requests[string(r.id)]
 	if !ok || req.ctx != r.ctx {
+		s.renderBusy = false
 		return
 	}
 	preflightNotice := r.err != nil && r.proof == nil && r.ctx.Err() == nil
-	if r.err == nil && !r.proof.valid(r.ctx, s.buffers, s.roots, s.override, s.ws.renderEvents(s.roots), s.diskGen) {
-		r.err = fmt.Errorf("render inputs changed while running; request a fresh render action")
+	if r.err == nil {
+		if !r.proof.stateValid(r.ctx, s.buffers, s.roots, s.override, s.ws.renderEvents(s.roots), s.diskGen) {
+			r.err = fmt.Errorf("render inputs changed while running; request a fresh render action")
+		} else if !r.diskValidated || r.validatedEditGen != s.editGeneration {
+			if r.revalidations >= 2 {
+				r.err = fmt.Errorf("render inputs changed while running; request a fresh render action")
+			} else {
+				curBuffers, curEditGen := maps.Clone(s.buffers), s.editGeneration
+				next := r
+				next.revalidations++
+				go func() {
+					if !next.proof.diskValid(next.ctx, curBuffers) {
+						next.err = fmt.Errorf("render inputs changed while running; request a fresh render action")
+					} else {
+						next.diskValidated = true
+						next.validatedEditGen = curEditGen
+					}
+					sendOrDone(s.rendered, next, s.done)
+				}()
+				return
+			}
+		}
 	}
+	s.renderBusy = false
 	req.stop()
 	delete(s.requests, string(r.id))
 	if r.err != nil {
@@ -626,10 +660,12 @@ func (s *Server) handleAnalysisResult(res completed) {
 			AnalysisScope: cmp.Or(pub.phase, "workspace"),
 		})
 		retained := false
+		owned := false
 		if p, err := workspace.PathFromURI(pub.uri); err == nil {
+			owned = workspace.Owner(s.roots, p) != ""
 			s.ws.withRLock(func() { retained = s.ws.files[canonURI(p)] != nil })
 		}
-		if pub.version == nil && len(pub.diagnostics) == 0 && !retained {
+		if (!owned || pub.version == nil) && len(pub.diagnostics) == 0 && !retained {
 			delete(s.published, pub.uri)
 		}
 	}
@@ -820,20 +856,12 @@ func (s *Server) handleDidOpen(m message) {
 		return
 	}
 	if !s.fitsBuffer(td.URI, len(td.Text)) {
-		rev := source.Revision(1)
-		if existed {
-			rev = old.revision + 1
-		}
-		s.refuseBuffer(td.URI, td.Version, rev, "open buffer text exceeds the 5 MiB file or 128 MiB retained-text budget")
+		s.refuseBuffer(td.URI, td.Version, old.revision, "open buffer text exceeds the 5 MiB file or 128 MiB retained-text budget")
 		return
 	}
 	snap, err := s.acceptBuffer(td.URI, td.Text, old.revision)
 	if err != nil {
-		rev := source.Revision(1)
-		if existed {
-			rev = old.revision + 1
-		}
-		s.refuseBuffer(td.URI, td.Version, rev, err.Error())
+		s.refuseBuffer(td.URI, td.Version, old.revision, err.Error())
 		return
 	}
 	s.buffers[td.URI] = buffer{
@@ -889,7 +917,7 @@ func (s *Server) handleDidChange(m message) {
 		budgetErr = "buffer unavailable after budget refusal; send a full replacement or close/reopen"
 	}
 	if budgetErr != "" {
-		s.refuseBuffer(uri, ver, nextRev, budgetErr)
+		s.refuseBuffer(uri, ver, old.revision, budgetErr)
 		return
 	}
 	if !valid {
@@ -898,7 +926,7 @@ func (s *Server) handleDidChange(m message) {
 	}
 	accepted, err := s.acceptBuffer(uri, snap.Text(), old.revision)
 	if err != nil {
-		s.refuseBuffer(uri, ver, nextRev, err.Error())
+		s.refuseBuffer(uri, ver, old.revision, err.Error())
 		return
 	}
 	s.recordFileEvent(uri)

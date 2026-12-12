@@ -774,6 +774,12 @@ func (s *workspaceIndex) domain(ctx context.Context, file *indexedFile, heldRead
 	return diags, len(docs)
 }
 
+func (s *workspaceIndex) emitPhase(step string, uri source.URI) {
+	if s.tracePhase != nil {
+		s.tracePhase(step, uri)
+	}
+}
+
 func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool, readScope string, releaseReadLocked func(), analyzer *analysis.Analyzer, result *completed) {
 	var old *indexedFile
 	var root *indexedRoot
@@ -798,6 +804,7 @@ func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool,
 		})
 	}
 	if old == nil || root == nil || root.catalog == nil {
+		s.emitPhase("workerReadMeta", uri)
 		return
 	}
 	expectedEvent, catalog, file := old.event, root.catalog, old
@@ -805,6 +812,7 @@ func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool,
 	if opened {
 		spelling = cmp.Or(string(b.snapshot.URI()), b.uri, string(uri))
 	}
+	s.emitPhase("workerReadMeta", uri)
 	if read || old.revision == 0 {
 		target, included, err := catalog.Select(path, opened)
 		removeFile := func() {
@@ -824,32 +832,50 @@ func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool,
 			return
 		}
 		var snapshot source.Snapshot
+		didDiskRead := false
 		if opened {
 			if b.unavailable != "" {
 				err = fmt.Errorf("%s", b.unavailable)
+				s.emitPhase("workerDiskBegin", uri)
 			} else if cur, stillOpen := s.documents.Snapshot(b.snapshot.URI()); !stillOpen || cur.Revision() != b.snapshot.Revision() {
+				s.emitPhase("workerDiskBegin", uri)
 				return
 			} else {
 				snapshot = b.snapshot
+				s.emitPhase("workerDiskBegin", uri)
 			}
 		} else if err == nil {
 			if ticket, beginErr := s.documents.BeginRead(source.URI(spelling)); beginErr != nil {
 				err = beginErr
-			} else if text, readErr := workspace.ReadFile(ctx, path); readErr != nil {
-				result.stats.DiskReads++
-				s.documents.DiscardRead(ticket)
-				err = readErr
+				s.emitPhase("workerDiskBegin", uri)
 			} else {
-				result.stats.DiskReads++
-				snapshot, err = s.documents.PublishRead(ticket, text)
+				s.emitPhase("workerDiskBegin", uri)
+				didDiskRead = true
+				if text, readErr := workspace.ReadFile(ctx, path); readErr != nil {
+					result.stats.DiskReads++
+					s.documents.DiscardRead(ticket)
+					err = readErr
+				} else {
+					result.stats.DiskReads++
+					snapshot, err = s.documents.PublishRead(ticket, text)
+				}
 			}
 		}
 		if !opened && os.IsNotExist(err) {
 			removeFile()
+			if didDiskRead {
+				s.emitPhase("workerDiskRead", uri)
+			}
 			return
 		}
 		if errors.Is(err, shared.ErrStale) || errors.Is(err, shared.ErrOverlay) {
+			if didDiskRead {
+				s.emitPhase("workerDiskRead", uri)
+			}
 			return
+		}
+		if didDiskRead {
+			s.emitPhase("workerDiskRead", uri)
 		}
 		file = &indexedFile{uri: uri, path: path, spelling: spelling, root: rootPath, target: target, err: err, event: expectedEvent}
 		if snapshot.URI() != "" {
@@ -918,6 +944,7 @@ func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool,
 			root.finalDomain = root.finalDomain || cur.incomplete != file.incomplete || (cur.err != nil) != (file.err != nil)
 			s.enqueueAffected(uri, change)
 		})
+		s.emitPhase("workerCommitFacts", uri)
 		if aborted {
 			return
 		}
@@ -928,32 +955,40 @@ func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool,
 	diags, count := s.domain(ctx, file, read, readScope)
 	result.stats.DomainDocuments += count
 	diags, limited := boundedDiagnostics(diags)
-	cp, phase, ok := *file, "workspace", false
-	cp.diagnostics = diags
+	s.emitPhase("workerDomainRead", uri)
+	phase, ok := "workspace", false
 	s.withLock(func() {
 		cur := s.files[uri]
 		if cur == nil || cur.event != expectedEvent || cur.invalidated {
 			releaseReadLocked()
 			return
 		}
+		cp := *cur
+		cp.diagnostics = diags
 		ok, cp.bytes = true, retainedFileBytes(&cp)
 		if limited || s.summaryBytes-cur.bytes+cp.bytes > indexSummaryBytes {
+			hadProject := hasProject(cur.summary)
 			cp.summary, cp.schema, cp.err, cp.incomplete = analysis.Summary{}, nil, fmt.Errorf("workspace diagnostics exceed retained budget"), true
 			cp.diagnostics = []analysis.Diagnostic{inputDiagnostic(spelling, cp.err)}
-			root.issues[file.target.Scope] += wt.B2i(!file.incomplete && file.err == nil)
+			root.issues[cur.target.Scope] += wt.B2i(!cur.incomplete && cur.err == nil)
+			root.projectGeneration[cur.target.Scope] += uint64(wt.B2i(hadProject))
+			root.finalDomain = true
+			cp.bytes, diags = retainedFileBytes(&cp), cp.diagnostics
+			s.summaryBytes, s.files[uri] = s.summaryBytes+cp.bytes-cur.bytes, &cp
 			change, _ := s.facts.Remove(uri)
 			s.enqueueAffected(uri, change)
-			cp.bytes, diags = retainedFileBytes(&cp), cp.diagnostics
+		} else {
+			s.summaryBytes, s.files[uri] = s.summaryBytes+cp.bytes-cur.bytes, &cp
 		}
-		s.summaryBytes, s.files[uri] = s.summaryBytes+cp.bytes-cur.bytes, &cp
 		releaseReadLocked()
-		if !root.discovered || root.scopeReads[file.target.Scope] > 0 || root.scopeReads[""] > 0 {
+		if !root.discovered || root.scopeReads[cur.target.Scope] > 0 || root.scopeReads[""] > 0 {
 			phase = "document"
 			if root.discovered {
 				root.deferredDomain[uri] = true
 			}
 		}
 	})
+	s.emitPhase("workerCommitDiag", uri)
 	if ok {
 		var ver *int
 		if opened {
@@ -998,6 +1033,7 @@ func (s *workspaceIndex) popBatchLocked(ctx context.Context, maxN int) []poppedW
 }
 
 func (s *workspaceIndex) runPopped(ctx context.Context, w poppedWork, analyzer *analysis.Analyzer, out *completed) {
+	defer func() { s.emitPhase("workerComplete", w.job.URI) }()
 	defer s.queue.Complete(w.job)
 	defer func() {
 		if w.root != nil {

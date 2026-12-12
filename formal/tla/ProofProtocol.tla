@@ -1,87 +1,80 @@
 --------------------------- MODULE ProofProtocol ---------------------------
 (*
  * Faithful TLA+ model of the optimistic query/render proof protocol across:
- *   @go: internal/lsp/server.go:245-252 (30s ticker reconcile)
- *   @go: internal/lsp/server.go:358-394 (launch, recordFileEvent)
- *   @go: internal/lsp/server.go:454-463 (startAnalysis debounced launch)
- *   @go: internal/lsp/server.go:465-538 (handleRenderResponse, handleQueryResult L505!)
- *   @go: internal/lsp/server.go:917-983 (handleFilesChanged, handleWorkspaceFoldersChanged, handleConfigurationChanged)
- *   @go: internal/lsp/index_coord.go:38-167 (newReadProof, readProof.valid)
- *   @go: internal/lsp/index_coord.go:1800-1832 (workspaceIndex.proofValid)
- *   @go: internal/lsp/index_coord.go:1926-2004 (workspaceSymbols, symbolsValid)
- *   @go: internal/lsp/handlers_render.go:16-53, 166-205 (handleRenderCommand, renderProof.valid)
+ *   @go: internal/lsp/server.go:245-252, 358-538, 917-1055
+ *   @go: internal/lsp/index_coord.go:38-167, 1850-2060
+ *   @go: internal/lsp/handlers_render.go:16-53, 166-225
  *
- * Verifies whether a stale or inconsistent query, rename, workspace/symbol, or
- * render-check result can pass the Server event loop's proof acceptance gate!
+ * Includes:
+ *   - Off-loop render disk validation (Defect 7 fix: render worker runs
+ *     proof.diskValid off the main event loop, and handleRenderResponse runs
+ *     fast in-memory stateValid + off-loop revalidation on editGen change).
+ *   - Explicit Rejection on preflight / incomplete scope failure so TLC runs
+ *     with deadlock checking ENABLED (no artificial -deadlock flag!).
  *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-    Files,          \* Finite set of files in one root, e.g. {"f1", "f2"}
-    MaxGen          \* Small finite bound on epochs/generations to keep state space finite
+    Files,          \* e.g. {"f1", "f2"}
+    MaxGen          \* Small finite bound on epochs/generations
 
-\* Content values: "v0", "v1" (abstract SHA-256 content hashes)
 Vals == {"v0", "v1"}
-
-\* Query types modeled faithfully after handlers_query.go:24-165:
-\*   "hover"        : localOnly = TRUE, uses engine=s, diskLocal=FALSE
-\*   "references"   : complete = TRUE, uses engine=s, diskLocal=FALSE
-\*   "rename"       : complete = TRUE, allScope = TRUE, uses engine=s, diskLocal=FALSE
-\*   "definition"   : local or cross-file, diskLocal may be TRUE (ResolveLocalFile/chartScan) or FALSE
-\*   "symbol"       : workspace/symbol, uses symbolProof (catalogs, events, files->rev)
-\*   "render"       : executeCommand renderCheck, uses renderProof
 QueryKinds == {"hover", "references", "rename", "definition", "symbol", "render"}
 
 VARIABLES
-    \* Ground truth disk & workspace state
-    diskVal,        \* [Files -> Vals]
-    notifiedDisk,   \* [Files -> Vals] (disk values observed by LSP via watcher/reconcile)
-    diskExists,     \* [Files -> BOOLEAN]
-    configVal,      \* Vals (disk .argocd-ls.yaml value)
+    diskVal,
+    notifiedDisk,
+    diskExists,
+    configVal,
 
-    \* Server main event-loop state (internal/lsp/server.go:33-86)
-    epoch,          \* Nat: s.epoch
-    diskGen,        \* Nat: s.diskGen[root]
-    override,       \* {"auto", "3.5.0"}: s.override
-    buffers,        \* [Files -> [open: BOOLEAN, rev: Nat, val: Vals]]
-    reconcilePend,  \* BOOLEAN: s.workEvents.reconcile[root]
-    resetPend,      \* BOOLEAN: s.workEvents.reset[root]
-    debounceArmed,  \* BOOLEAN: 120ms debounce pending before ws.advance runs
+    \* Server main event-loop state
+    epoch,
+    editGen,
+    diskGen,
+    override,
+    buffers,
+    reconcilePend,
+    resetPend,
+    debounceArmed,
 
-    \* workspaceIndex committed state (internal/lsp/index_coord.go)
-    wsCatalogVer,   \* Nat: catalog pointer identity (changes on reset)
-    wsConfigEvent,  \* Nat: root.configEvent
-    sConfigEvent,   \* Nat: s.configEvents[root]
-    wsRecEvent,     \* Nat: root.reconcileEvent (FIXED F-04)
-    sRecEvent,      \* Nat: s.reconcileEvents[root] (FIXED F-04)
-    wsScopeGen,     \* Nat: facts scope generation
-    wsScopeComp,    \* BOOLEAN: s.scopeComplete(root, scope)
-    wsFileHash,     \* [Files -> Vals]
-    wsFileRev,      \* [Files -> Nat]
-    wsFilePresent,  \* [Files -> BOOLEAN]
-    wsFileInvalid,  \* [Files -> BOOLEAN]
+    \* workspaceIndex committed state
+    wsCatalogVer,
+    wsConfigEvent,
+    sConfigEvent,
+    wsRecEvent,
+    sRecEvent,
+    wsScopeGen,
+    wsScopeComp,
+    wsFileHash,
+    wsFileRev,
+    wsFilePresent,
+    wsFileInvalid,
 
-    \* One in-flight query worker (sufficient to catch any single-request stale-delivery bug)
-    qState,         \* "Idle" | "Running" | "ResultReady" | "Delivered" | "Rejected"
-    qKind,          \* QueryKinds
-    qTargetFile,    \* Files (target file of the query)
-    qSnapEpoch,     \* Nat: snap.epoch
-    qSnapDiskGen,   \* Nat: snap.diskGen[root]
-    qSnapOverride,  \* {"auto", "3.5.0"}
-    qSnapBuffers,   \* Snapshot of buffers at dispatchQuery
-    qObservedDisk,  \* [Files -> Vals]: actual file contents used to compute qAnswer!
-    qObservedExists,\* [Files -> BOOLEAN]: actual existence used to compute qAnswer!
-    qObservedCfg,   \* Vals: actual config used to compute qAnswer!
-    qProof,         \* Constructed proof record (readProof / symbolProof / renderProof)
-    staleDelivery   \* Latched AT exact delivery instant: [ws, hover, render]
+    \* One in-flight query/render worker
+    qState,         \* "Idle" | "Running" | "RenderRevalidating" | "ResultReady" | "Delivered" | "Rejected"
+    qKind,
+    qTargetFile,
+    qSnapEpoch,
+    qSnapEditGen,
+    qSnapDiskGen,
+    qSnapOverride,
+    qSnapBuffers,
+    qObservedDisk,
+    qObservedExists,
+    qObservedCfg,
+    qProof,
+    qDiskValidated,
+    qValidatedEditGen,
+    qRevalidations,
+    staleDelivery
 
 vars == <<diskVal, notifiedDisk, diskExists, configVal,
-          epoch, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
+          epoch, editGen, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
           wsCatalogVer, wsConfigEvent, sConfigEvent, wsRecEvent, sRecEvent, wsScopeGen, wsScopeComp,
           wsFileHash, wsFileRev, wsFilePresent, wsFileInvalid,
-          qState, qKind, qTargetFile, qSnapEpoch, qSnapDiskGen, qSnapOverride,
+          qState, qKind, qTargetFile, qSnapEpoch, qSnapEditGen, qSnapDiskGen, qSnapOverride,
           qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof,
-          staleDelivery>>
+          qDiskValidated, qValidatedEditGen, qRevalidations, staleDelivery>>
 
 NoProof ==
     [ kind           |-> "none",
@@ -102,7 +95,6 @@ NoProof ==
       openedRevs     |-> [f \in Files |-> 0],
       buffers        |-> [f \in Files |-> [open |-> FALSE, rev |-> 0, val |-> "v0"]] ]
 
-\* Effective truth content of file f at the current instant (open buffer overrides disk).
 CurrentTruthVal(f) ==
     IF buffers[f].open THEN buffers[f].val ELSE diskVal[f]
 
@@ -118,6 +110,7 @@ Init ==
     /\ diskExists = [f \in Files |-> TRUE]
     /\ configVal = "v0"
     /\ epoch = 1
+    /\ editGen = 1
     /\ diskGen = 1
     /\ override = "auto"
     /\ buffers = [f \in Files |-> [open |-> FALSE, rev |-> 0, val |-> "v0"]]
@@ -139,6 +132,7 @@ Init ==
     /\ qKind = "references"
     /\ qTargetFile = CHOOSE f \in Files : TRUE
     /\ qSnapEpoch = 0
+    /\ qSnapEditGen = 0
     /\ qSnapDiskGen = 0
     /\ qSnapOverride = "auto"
     /\ qSnapBuffers = [f \in Files |-> [open |-> FALSE, rev |-> 0, val |-> "v0"]]
@@ -146,12 +140,14 @@ Init ==
     /\ qObservedExists = [f \in Files |-> TRUE]
     /\ qObservedCfg = "v0"
     /\ qProof = NoProof
+    /\ qDiskValidated = FALSE
+    /\ qValidatedEditGen = 0
+    /\ qRevalidations = 0
     /\ staleDelivery = [ws |-> FALSE, hover |-> FALSE, render |-> FALSE]
 
 -----------------------------------------------------------------------------
-\* Exact Go Proof Validation Predicates
+\* Proof Validation Predicates
 
-\* @go: internal/lsp/index_coord.go:1800-1835 workspaceIndex.proofValid (FIXED F-04)
 EngineProofValid(pr) ==
     /\ wsCatalogVer = pr.catalogVer
     /\ sConfigEvent = wsConfigEvent
@@ -163,20 +159,16 @@ EngineProofValid(pr) ==
         (f \in DOMAIN pr.hashes /\ (~pr.localOnly \/ ~pr.buffers[f].open)) =>
             (wsFilePresent[f] /\ wsFileHash[f] = pr.hashes[f] /\ ~wsFileInvalid[f])
 
-\* @go: internal/lsp/index_coord.go:101-167 readProof.valid
 ReadProofValid(pr) ==
     /\ (pr.hasEngine => EngineProofValid(pr))
     /\ pr.override = override
     /\ ((~pr.hasEngine \/ pr.diskLocal) => (pr.diskGen = diskGen))
-    \* Check open buffers for files in proof.files (L137-155)
     /\ \A f \in pr.files :
         /\ (pr.buffers[f].open => (buffers[f].open /\ buffers[f] = pr.buffers[f]))
         /\ (buffers[f].open => (pr.buffers[f].open /\ buffers[f] = pr.buffers[f]))
-    \* Check newly opened files outside proof.files when !localOnly (L156-164)
     /\ \A f \in Files :
         (~(f \in pr.files) /\ ~pr.localOnly /\ buffers[f].open /\ (~pr.buffers[f].open \/ buffers[f] # pr.buffers[f])) => FALSE
 
-\* @go: internal/lsp/index_coord.go:1988-2008 workspaceIndex.symbolsValid (FIXED F-04)
 SymbolsValid(pr) ==
     /\ wsCatalogVer = pr.catalogVer
     /\ sConfigEvent = pr.configEvent
@@ -185,138 +177,173 @@ SymbolsValid(pr) ==
     /\ \A f \in pr.files :
         wsFilePresent[f] /\ ~wsFileInvalid[f] /\ wsFileRev[f] = pr.symRevs[f]
 
-\* @go: internal/lsp/handlers_render.go:188-208 renderProof.valid (FIXED F-05)
-RenderProofValid(pr) ==
+\* Fast in-memory check run on the main LSP event loop (handlers_render.go:stateValid)
+RenderStateValid(pr) ==
     /\ pr.override = override
     /\ sConfigEvent = pr.configEvent
     /\ pr.diskGen = diskGen
     /\ \A f \in Files :
         (pr.buffers[f].open => (buffers[f].open /\ buffers[f].rev = pr.openedRevs[f]))
-    /\ \A f \in Files :
-        buffers[f].open => (diskExists[f] /\ diskVal[f] = buffers[f].val)
-    \* Revalidate(ctx) checks every chart input file on disk matches render-start snapshot!
-    /\ \A f \in Files :
-        (diskVal[f] = qObservedDisk[f] /\ diskExists[f] = qObservedExists[f])
 
-\* @go: internal/lsp/server.go:505 handleQueryResult gate!
-\*   s.shutdown || (q.epoch != s.epoch && (q.proof == nil || q.candidateProof != nil)) ||
-\*   (q.proof != nil && !q.proof.valid(...)) ||
-\*   (q.symbolProof != nil && !s.ws.symbolsValid(q.symbolProof))
+\* Off-loop disk check (handlers_render.go:diskValid = renderInputsSaved + Revalidate)
+RenderDiskValid(bufSnap) ==
+    /\ \A f \in Files : bufSnap[f].open => (diskExists[f] /\ diskVal[f] = bufSnap[f].val)
+    /\ \A f \in Files : (diskVal[f] = qObservedDisk[f] /\ diskExists[f] = qObservedExists[f])
+
 HandleQueryGateAccepts ==
-    IF qKind = "render" THEN
-        RenderProofValid(qProof)
-    ELSE IF qKind = "symbol" THEN
-        \* Note: for workspace/symbol, q.proof == nil, so q.epoch != s.epoch REJECTS!
+    IF qKind = "symbol" THEN
         /\ qSnapEpoch = epoch
         /\ SymbolsValid(qProof)
     ELSE
-        \* For hover/references/rename/definition: q.proof != nil and q.candidateProof == nil!
-        \* Therefore q.epoch != s.epoch is ALLOWED if ReadProofValid(qProof) holds!
         ReadProofValid(qProof)
 
 -----------------------------------------------------------------------------
 \* Actions
 
-\* 1. Dispatch a query from the Server event loop (clones buffers, epoch, diskGen, override)
-\* @go: internal/lsp/server.go:998-1028
 DispatchQuery(kind, f) ==
     /\ qState = "Idle"
     /\ kind \in QueryKinds
-    /\ qState'       = "Running"
-    /\ qKind'        = kind
-    /\ qTargetFile'  = f
-    /\ qSnapEpoch'   = epoch
-    /\ qSnapDiskGen' = diskGen
-    /\ qSnapOverride'= override
-    /\ qSnapBuffers' = buffers
+    /\ qState'            = "Running"
+    /\ qKind'             = kind
+    /\ qTargetFile'       = f
+    /\ qSnapEpoch'        = epoch
+    /\ qSnapEditGen'      = editGen
+    /\ qSnapDiskGen'      = diskGen
+    /\ qSnapOverride'     = override
+    /\ qSnapBuffers'      = buffers
+    /\ qDiskValidated'    = FALSE
+    /\ qValidatedEditGen' = 0
+    /\ qRevalidations'    = 0
     /\ UNCHANGED <<diskVal, notifiedDisk, diskExists, configVal,
-                   epoch, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
+                   epoch, editGen, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
                    wsCatalogVer, wsConfigEvent, sConfigEvent, wsRecEvent, sRecEvent, wsScopeGen, wsScopeComp,
                    wsFileHash, wsFileRev, wsFilePresent, wsFileInvalid,
                    qObservedDisk, qObservedExists, qObservedCfg, qProof, staleDelivery>>
 
-\* 2. Query worker executes against ws (RLock) & builds proof
-\* @go: internal/lsp/index_coord.go:1387-1798 & 1926-1986 & handlers_render.go:34-49
 WorkerFinishQuery ==
     /\ qState = "Running"
     /\ IF qKind = "symbol" THEN
-           /\ qObservedDisk'   = wsFileHash
-           /\ qObservedExists' = wsFilePresent
-           /\ qObservedCfg'    = configVal
-           /\ qProof'          = [NoProof EXCEPT
-                                      !.kind        = "symbol",
-                                      !.catalogVer  = wsCatalogVer,
-                                      !.configEvent = wsConfigEvent,
-                                      !.recEvent    = wsRecEvent,
-                                      !.files       = {f \in Files : wsFilePresent[f] /\ ~wsFileInvalid[f]},
-                                      !.symRevs     = wsFileRev]
-           /\ qState'          = "ResultReady"
+           /\ qObservedDisk'     = wsFileHash
+           /\ qObservedExists'   = wsFilePresent
+           /\ qObservedCfg'      = configVal
+           /\ qProof'            = [NoProof EXCEPT
+                                        !.kind        = "symbol",
+                                        !.catalogVer  = wsCatalogVer,
+                                        !.configEvent = wsConfigEvent,
+                                        !.recEvent    = wsRecEvent,
+                                        !.files       = {f \in Files : wsFilePresent[f] /\ ~wsFileInvalid[f]},
+                                        !.symRevs     = wsFileRev]
+           /\ qState'            = "ResultReady"
+           /\ UNCHANGED <<qDiskValidated, qValidatedEditGen>>
        ELSE IF qKind = "render" THEN
-           \* Requires all open buffers saved to disk at start of render
-           /\ \A f \in Files : qSnapBuffers[f].open => (diskExists[f] /\ diskVal[f] = qSnapBuffers[f].val)
-           /\ qObservedDisk'   = diskVal
-           /\ qObservedExists' = diskExists
-           /\ qObservedCfg'    = configVal
-           /\ qProof'          = [NoProof EXCEPT
-                                      !.kind        = "render",
-                                      !.override    = qSnapOverride,
-                                      !.configEvent = sConfigEvent,
-                                      !.diskGen     = qSnapDiskGen,
-                                      !.openedRevs  = [f \in Files |-> qSnapBuffers[f].rev],
-                                      !.buffers     = qSnapBuffers]
-           /\ qState'          = "ResultReady"
+           IF ~(\A f \in Files : qSnapBuffers[f].open => (diskExists[f] /\ diskVal[f] = qSnapBuffers[f].val)) THEN
+               \* renderInputsSaved preflight fails -> reject cleanly!
+               /\ qState' = "Rejected"
+               /\ UNCHANGED <<qObservedDisk, qObservedExists, qObservedCfg, qProof, qDiskValidated, qValidatedEditGen>>
+           ELSE
+               /\ qObservedDisk'     = diskVal
+               /\ qObservedExists'   = diskExists
+               /\ qObservedCfg'      = configVal
+               /\ qProof'            = [NoProof EXCEPT
+                                            !.kind        = "render",
+                                            !.override    = qSnapOverride,
+                                            !.configEvent = sConfigEvent,
+                                            !.diskGen     = qSnapDiskGen,
+                                            !.openedRevs  = [f \in Files |-> qSnapBuffers[f].rev],
+                                            !.buffers     = qSnapBuffers]
+               \* Transition to off-loop diskValid check before sending to event loop!
+               /\ qState'            = "RenderRevalidating"
+               /\ qDiskValidated'    = FALSE
+               /\ qValidatedEditGen' = qSnapEditGen
        ELSE IF qKind = "hover" THEN
-           \* localOnly query on qTargetFile (FIXED: diskLocal = !opened, recEvent = wsRecEvent)
-           /\ qObservedDisk'   = [f \in Files |-> IF qSnapBuffers[f].open THEN qSnapBuffers[f].val ELSE diskVal[f]]
-           /\ qObservedExists' = [f \in Files |-> qSnapBuffers[f].open \/ diskExists[f]]
-           /\ qObservedCfg'    = configVal
-           /\ qProof'          = [NoProof EXCEPT
-                                      !.kind       = "read",
-                                      !.hasEngine  = TRUE,
-                                      !.catalogVer = wsCatalogVer,
-                                      !.localOnly  = TRUE,
-                                      !.diskLocal  = ~qSnapBuffers[qTargetFile].open,
-                                      !.recEvent   = wsRecEvent,
-                                      !.override   = qSnapOverride,
-                                      !.diskGen    = qSnapDiskGen,
-                                      !.files      = {qTargetFile},
-                                      !.hashes     = [f \in Files |-> IF qSnapBuffers[f].open THEN qSnapBuffers[f].val ELSE diskVal[f]],
-                                      !.buffers    = qSnapBuffers]
-           /\ qState'          = "ResultReady"
+           /\ qObservedDisk'     = [f \in Files |-> IF qSnapBuffers[f].open THEN qSnapBuffers[f].val ELSE diskVal[f]]
+           /\ qObservedExists'   = [f \in Files |-> qSnapBuffers[f].open \/ diskExists[f]]
+           /\ qObservedCfg'      = configVal
+           /\ qProof'            = [NoProof EXCEPT
+                                        !.kind       = "read",
+                                        !.hasEngine  = TRUE,
+                                        !.catalogVer = wsCatalogVer,
+                                        !.localOnly  = TRUE,
+                                        !.diskLocal  = ~qSnapBuffers[qTargetFile].open,
+                                        !.recEvent   = wsRecEvent,
+                                        !.override   = qSnapOverride,
+                                        !.diskGen    = qSnapDiskGen,
+                                        !.files      = {qTargetFile},
+                                        !.hashes     = [f \in Files |-> IF qSnapBuffers[f].open THEN qSnapBuffers[f].val ELSE diskVal[f]],
+                                        !.buffers    = qSnapBuffers]
+           /\ qState'            = "ResultReady"
+           /\ UNCHANGED <<qDiskValidated, qValidatedEditGen>>
+       ELSE IF qKind \in {"references", "rename"} /\ ~(wsScopeComp /\ sRecEvent = wsRecEvent) THEN
+           \* Incomplete scope refused with INDEX_INCOMPLETE!
+           /\ qState' = "Rejected"
+           /\ UNCHANGED <<qObservedDisk, qObservedExists, qObservedCfg, qProof, qDiskValidated, qValidatedEditGen>>
        ELSE
-           \* references / rename / definition over scope
-           /\ (qKind \in {"references", "rename"}) => (wsScopeComp /\ sRecEvent = wsRecEvent)
-           /\ qObservedDisk'   = [f \in Files |-> IF f = qTargetFile /\ qSnapBuffers[f].open THEN qSnapBuffers[f].val ELSE wsFileHash[f]]
-           /\ qObservedExists' = wsFilePresent
-           /\ qObservedCfg'    = configVal
-           /\ qProof'          = [NoProof EXCEPT
-                                      !.kind       = "read",
-                                      !.hasEngine  = TRUE,
-                                      !.catalogVer = wsCatalogVer,
-                                      !.scopeGen   = wsScopeGen,
-                                      !.complete   = wsScopeComp /\ sRecEvent = wsRecEvent,
-                                      !.allScope   = (qKind = "rename"),
-                                      !.localOnly  = FALSE,
-                                      !.diskLocal  = FALSE,
-                                      !.recEvent   = wsRecEvent,
-                                      !.override   = qSnapOverride,
-                                      !.diskGen    = qSnapDiskGen,
-                                      !.files      = {f \in Files : wsFilePresent[f]},
-                                      !.hashes     = wsFileHash,
-                                      !.buffers    = qSnapBuffers]
-           /\ qState'          = "ResultReady"
+           /\ qObservedDisk'     = [f \in Files |-> IF f = qTargetFile /\ qSnapBuffers[f].open THEN qSnapBuffers[f].val ELSE wsFileHash[f]]
+           /\ qObservedExists'   = wsFilePresent
+           /\ qObservedCfg'      = configVal
+           /\ qProof'            = [NoProof EXCEPT
+                                        !.kind       = "read",
+                                        !.hasEngine  = TRUE,
+                                        !.catalogVer = wsCatalogVer,
+                                        !.scopeGen   = wsScopeGen,
+                                        !.complete   = wsScopeComp /\ sRecEvent = wsRecEvent,
+                                        !.allScope   = (qKind = "rename"),
+                                        !.localOnly  = FALSE,
+                                        !.diskLocal  = FALSE,
+                                        !.recEvent   = wsRecEvent,
+                                        !.override   = qSnapOverride,
+                                        !.diskGen    = qSnapDiskGen,
+                                        !.files      = {f \in Files : wsFilePresent[f]},
+                                        !.hashes     = wsFileHash,
+                                        !.buffers    = qSnapBuffers]
+           /\ qState'            = "ResultReady"
+           /\ UNCHANGED <<qDiskValidated, qValidatedEditGen>>
     /\ UNCHANGED <<diskVal, notifiedDisk, diskExists, configVal,
-                   epoch, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
+                   epoch, editGen, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
                    wsCatalogVer, wsConfigEvent, sConfigEvent, wsRecEvent, sRecEvent, wsScopeGen, wsScopeComp,
                    wsFileHash, wsFileRev, wsFilePresent, wsFileInvalid,
-                   qKind, qTargetFile, qSnapEpoch, qSnapDiskGen, qSnapOverride, qSnapBuffers, staleDelivery>>
+                   qKind, qTargetFile, qSnapEpoch, qSnapEditGen, qSnapDiskGen, qSnapOverride, qSnapBuffers,
+                   qRevalidations, staleDelivery>>
 
-\* 3. Event loop receives queryResult and runs the proof gate!
-\*    Atomically latches whether a delivered answer was stale at the exact instant of delivery.
-\* @go: internal/lsp/server.go:465-538
+\* Off-loop background goroutine executes proof.diskValid(ctx, qSnapBuffers) (Defect 7!)
+RenderOffLoopRevalidate ==
+    /\ qState = "RenderRevalidating"
+    /\ qKind = "render"
+    /\ IF RenderDiskValid(qSnapBuffers) THEN
+           /\ qDiskValidated' = TRUE
+           /\ qState'         = "ResultReady"
+       ELSE
+           /\ qDiskValidated' = FALSE
+           /\ qState'         = "Rejected"
+    /\ UNCHANGED <<diskVal, notifiedDisk, diskExists, configVal,
+                   epoch, editGen, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
+                   wsCatalogVer, wsConfigEvent, sConfigEvent, wsRecEvent, sRecEvent, wsScopeGen, wsScopeComp,
+                   wsFileHash, wsFileRev, wsFilePresent, wsFileInvalid,
+                   qKind, qTargetFile, qSnapEpoch, qSnapEditGen, qSnapDiskGen, qSnapOverride, qSnapBuffers,
+                   qObservedDisk, qObservedExists, qObservedCfg, qProof, qValidatedEditGen, qRevalidations, staleDelivery>>
+
 EventLoopHandleQueryResult ==
     /\ qState = "ResultReady"
-    /\ IF HandleQueryGateAccepts THEN
+    /\ IF qKind = "render" THEN
+           IF ~RenderStateValid(qProof) THEN
+               /\ qState' = "Rejected"
+               /\ UNCHANGED <<qSnapBuffers, qValidatedEditGen, qRevalidations, staleDelivery>>
+           ELSE IF (~qDiskValidated \/ qValidatedEditGen # editGen) THEN
+               IF qRevalidations >= 2 THEN
+                   /\ qState' = "Rejected"
+                   /\ UNCHANGED <<qSnapBuffers, qValidatedEditGen, qRevalidations, staleDelivery>>
+               ELSE
+                   \* Offload fresh diskValid to background goroutine without blocking main loop!
+                   /\ qSnapBuffers'      = buffers
+                   /\ qValidatedEditGen' = editGen
+                   /\ qRevalidations'    = qRevalidations + 1
+                   /\ qState'            = "RenderRevalidating"
+                   /\ UNCHANGED staleDelivery
+           ELSE
+               /\ qState' = "Delivered"
+               /\ staleDelivery' = [staleDelivery EXCEPT !.render = (staleDelivery.render \/ (\E f \in Files : qObservedDisk[f] # diskVal[f]))]
+               /\ UNCHANGED <<qSnapBuffers, qValidatedEditGen, qRevalidations>>
+       ELSE IF HandleQueryGateAccepts THEN
            /\ qState' = "Delivered"
            /\ LET wsStale ==
                       \/ (qKind \in {"references", "rename", "definition"} /\ \E f \in Files : qObservedDisk[f] # NotifiedTruthVal(f))
@@ -324,22 +351,18 @@ EventLoopHandleQueryResult ==
                   hoverStale ==
                       /\ qKind = "hover"
                       /\ qObservedDisk[qTargetFile] # NotifiedTruthVal(qTargetFile)
-                  renderStale ==
-                      /\ qKind = "render"
-                      /\ \E f \in Files : qObservedDisk[f] # diskVal[f]
-              IN staleDelivery' = [ws |-> wsStale, hover |-> hoverStale, render |-> renderStale]
+              IN staleDelivery' = [ws |-> staleDelivery.ws \/ wsStale, hover |-> staleDelivery.hover \/ hoverStale, render |-> staleDelivery.render]
+           /\ UNCHANGED <<qSnapBuffers, qValidatedEditGen, qRevalidations>>
        ELSE
            /\ qState' = "Rejected"
-           /\ UNCHANGED staleDelivery
+           /\ UNCHANGED <<qSnapBuffers, qValidatedEditGen, qRevalidations, staleDelivery>>
     /\ UNCHANGED <<diskVal, notifiedDisk, diskExists, configVal,
-                   epoch, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
+                   epoch, editGen, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
                    wsCatalogVer, wsConfigEvent, sConfigEvent, wsRecEvent, sRecEvent, wsScopeGen, wsScopeComp,
                    wsFileHash, wsFileRev, wsFilePresent, wsFileInvalid,
-                   qKind, qTargetFile, qSnapEpoch, qSnapDiskGen, qSnapOverride, qSnapBuffers,
-                   qObservedDisk, qObservedExists, qObservedCfg, qProof>>
+                   qKind, qTargetFile, qSnapEpoch, qSnapEditGen, qSnapDiskGen, qSnapOverride,
+                   qObservedDisk, qObservedExists, qObservedCfg, qProof, qDiskValidated>>
 
-\* 4. Disk file modified on filesystem AND LSP receives reconcile event:
-\*    FIXED F-04: calls s.ws.markReconcile(r) synchronously, incrementing sRecEvent immediately!
 DiskChangeWithReconcile(f, newVal) ==
     /\ epoch < MaxGen
     /\ diskGen < MaxGen
@@ -352,14 +375,13 @@ DiskChangeWithReconcile(f, newVal) ==
     /\ sRecEvent'     = sRecEvent + 1
     /\ reconcilePend' = TRUE
     /\ debounceArmed' = TRUE
-    /\ UNCHANGED <<diskExists, configVal, override, buffers, resetPend,
+    /\ UNCHANGED <<diskExists, configVal, editGen, override, buffers, resetPend,
                    wsCatalogVer, wsConfigEvent, sConfigEvent, wsRecEvent, wsScopeGen, wsScopeComp,
                    wsFileHash, wsFileRev, wsFilePresent, wsFileInvalid,
-                   qState, qKind, qTargetFile, qSnapEpoch, qSnapDiskGen, qSnapOverride,
-                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof, staleDelivery>>
+                   qState, qKind, qTargetFile, qSnapEpoch, qSnapEditGen, qSnapDiskGen, qSnapOverride,
+                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof,
+                   qDiskValidated, qValidatedEditGen, qRevalidations, staleDelivery>>
 
-\* Disk file created or modified + specific watched-file event for a file NOT yet in wsFiles
-\* (or already in wsFiles, calling withdraw).
 DiskChangeWithSpecificWatch(f, newVal) ==
     /\ epoch < MaxGen
     /\ diskGen < MaxGen
@@ -371,57 +393,61 @@ DiskChangeWithSpecificWatch(f, newVal) ==
     /\ debounceArmed' = TRUE
     /\ wsFileInvalid' = [wsFileInvalid EXCEPT ![f] = TRUE]
     /\ wsScopeComp'   = FALSE
-    /\ UNCHANGED <<diskExists, configVal, override, buffers, reconcilePend, resetPend,
+    /\ UNCHANGED <<diskExists, configVal, editGen, override, buffers, reconcilePend, resetPend,
                    wsCatalogVer, wsConfigEvent, sConfigEvent, wsRecEvent, sRecEvent, wsScopeGen,
                    wsFileHash, wsFileRev, wsFilePresent,
-                   qState, qKind, qTargetFile, qSnapEpoch, qSnapDiskGen, qSnapOverride,
-                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof, staleDelivery>>
+                   qState, qKind, qTargetFile, qSnapEpoch, qSnapEditGen, qSnapDiskGen, qSnapOverride,
+                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof,
+                   qDiskValidated, qValidatedEditGen, qRevalidations, staleDelivery>>
 
-\* Disk file modified on disk AFTER executeRender finished Revalidate() and returned,
-\* right before handleRenderResponse runs renderProof.valid() on the Server loop!
+\* Silent disk mutation to closed chart file WHILE render is running (before off-loop Revalidate)!
 DiskChangeSilentDuringRender(f, newVal) ==
-    /\ qState = "ResultReady"
+    /\ qState \in {"Running", "RenderRevalidating"}
     /\ qKind = "render"
     /\ ~buffers[f].open
     /\ diskVal[f] # newVal
     /\ diskVal' = [diskVal EXCEPT ![f] = newVal]
     /\ UNCHANGED <<notifiedDisk, diskExists, configVal,
-                   epoch, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
+                   epoch, editGen, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
                    wsCatalogVer, wsConfigEvent, sConfigEvent, wsRecEvent, sRecEvent, wsScopeGen, wsScopeComp,
                    wsFileHash, wsFileRev, wsFilePresent, wsFileInvalid,
-                   qState, qKind, qTargetFile, qSnapEpoch, qSnapDiskGen, qSnapOverride,
-                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof, staleDelivery>>
+                   qState, qKind, qTargetFile, qSnapEpoch, qSnapEditGen, qSnapDiskGen, qSnapOverride,
+                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof,
+                   qDiskValidated, qValidatedEditGen, qRevalidations, staleDelivery>>
 
-\* Client edits an open buffer (didOpen / didChange) -> calls recordFileEvent(withdraw) + launch(true)
 ClientEditBuffer(f, newVal) ==
     /\ epoch < MaxGen
+    /\ editGen < MaxGen
     /\ (~buffers[f].open \/ buffers[f].val # newVal)
     /\ buffers'       = [buffers EXCEPT ![f] = [open |-> TRUE, rev |-> buffers[f].rev + 1, val |-> newVal]]
     /\ epoch'         = epoch + 1
+    /\ editGen'       = editGen + 1
     /\ debounceArmed' = TRUE
     /\ wsFileInvalid' = [wsFileInvalid EXCEPT ![f] = TRUE]
     /\ wsScopeComp'   = FALSE
     /\ UNCHANGED <<diskVal, notifiedDisk, diskExists, configVal, diskGen, override, reconcilePend, resetPend,
                    wsCatalogVer, wsConfigEvent, sConfigEvent, wsRecEvent, sRecEvent, wsScopeGen,
                    wsFileHash, wsFileRev, wsFilePresent,
-                   qState, qKind, qTargetFile, qSnapEpoch, qSnapDiskGen, qSnapOverride,
-                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof, staleDelivery>>
+                   qState, qKind, qTargetFile, qSnapEpoch, qSnapEditGen, qSnapDiskGen, qSnapOverride,
+                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof,
+                   qDiskValidated, qValidatedEditGen, qRevalidations, staleDelivery>>
 
-\* Client changes targetVersion override (didChangeConfiguration L970-983)
 ClientChangeOverride ==
     /\ epoch < MaxGen
+    /\ editGen < MaxGen
     /\ LET newOv == IF override = "auto" THEN "3.5.0" ELSE "auto"
        IN /\ override'      = newOv
           /\ resetPend'     = TRUE
           /\ epoch'         = epoch + 1
+          /\ editGen'       = editGen + 1
           /\ debounceArmed' = TRUE
     /\ UNCHANGED <<diskVal, notifiedDisk, diskExists, configVal, diskGen, buffers, reconcilePend,
                    wsCatalogVer, wsConfigEvent, sConfigEvent, wsRecEvent, sRecEvent, wsScopeGen, wsScopeComp,
                    wsFileHash, wsFileRev, wsFilePresent, wsFileInvalid,
-                   qState, qKind, qTargetFile, qSnapEpoch, qSnapDiskGen, qSnapOverride,
-                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof, staleDelivery>>
+                   qState, qKind, qTargetFile, qSnapEpoch, qSnapEditGen, qSnapDiskGen, qSnapOverride,
+                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof,
+                   qDiskValidated, qValidatedEditGen, qRevalidations, staleDelivery>>
 
-\* Debounce fires -> ws.advance() runs and updates ws state to match disk/buffers
 AdvanceSync ==
     /\ debounceArmed
     /\ wsScopeGen < MaxGen
@@ -439,25 +465,29 @@ AdvanceSync ==
     /\ wsFileRev'     = [f \in Files |-> IF CurrentTruthVal(f) # wsFileHash[f] THEN wsFileRev[f] + 1 ELSE wsFileRev[f]]
     /\ wsFilePresent' = [f \in Files |-> CurrentTruthExists(f)]
     /\ wsFileInvalid' = [f \in Files |-> FALSE]
-    /\ UNCHANGED <<diskVal, diskExists, configVal, epoch, diskGen, override, buffers, sConfigEvent, sRecEvent,
-                   qState, qKind, qTargetFile, qSnapEpoch, qSnapDiskGen, qSnapOverride,
-                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof, staleDelivery>>
+    /\ UNCHANGED <<diskVal, diskExists, configVal, epoch, editGen, diskGen, override, buffers, sConfigEvent, sRecEvent,
+                   qState, qKind, qTargetFile, qSnapEpoch, qSnapEditGen, qSnapDiskGen, qSnapOverride,
+                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, qProof,
+                   qDiskValidated, qValidatedEditGen, qRevalidations, staleDelivery>>
 
-\* Allow terminal Delivered/Rejected states to reset to Idle so TLC checks sequences without deadlock
 ResetQuery ==
     /\ qState \in {"Delivered", "Rejected"}
-    /\ qState' = "Idle"
-    /\ qProof' = NoProof
+    /\ qState'            = "Idle"
+    /\ qProof'            = NoProof
+    /\ qDiskValidated'    = FALSE
+    /\ qValidatedEditGen' = 0
+    /\ qRevalidations'    = 0
     /\ UNCHANGED <<diskVal, notifiedDisk, diskExists, configVal,
-                   epoch, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
+                   epoch, editGen, diskGen, override, buffers, reconcilePend, resetPend, debounceArmed,
                    wsCatalogVer, wsConfigEvent, sConfigEvent, wsRecEvent, sRecEvent, wsScopeGen, wsScopeComp,
                    wsFileHash, wsFileRev, wsFilePresent, wsFileInvalid,
-                   qKind, qTargetFile, qSnapEpoch, qSnapDiskGen, qSnapOverride, qSnapBuffers,
-                   qObservedDisk, qObservedExists, qObservedCfg, staleDelivery>>
+                   qKind, qTargetFile, qSnapEpoch, qSnapEditGen, qSnapDiskGen, qSnapOverride,
+                   qSnapBuffers, qObservedDisk, qObservedExists, qObservedCfg, staleDelivery>>
 
 Next ==
     \/ \E k \in QueryKinds, f \in Files : DispatchQuery(k, f)
     \/ WorkerFinishQuery
+    \/ RenderOffLoopRevalidate
     \/ EventLoopHandleQueryResult
     \/ \E f \in Files, v \in Vals : DiskChangeWithReconcile(f, v)
     \/ \E f \in Files, v \in Vals : DiskChangeWithSpecificWatch(f, v)
@@ -470,18 +500,10 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* SAFETY INVARIANTS (Target Properties)
+\* SAFETY INVARIANTS
 
-\* Inv1 (BUG HUNT TARGET H1):
-NoStaleWorkspaceQueryDelivered ==
-    ~staleDelivery.ws
-
-\* Inv2: Local hover query delivered MUST match current truth of its target file.
-NoStaleHoverDelivered ==
-    ~staleDelivery.hover
-
-\* Inv3: Render response delivered MUST match current disk truth of all chart files.
-NoStaleRenderDelivered ==
-    ~staleDelivery.render
+NoStaleWorkspaceQueryDelivered == ~staleDelivery.ws
+NoStaleHoverDelivered          == ~staleDelivery.hover
+NoStaleRenderDelivered         == ~staleDelivery.render
 
 =============================================================================

@@ -1,46 +1,52 @@
 -------------------------- MODULE ToolkitDocuments --------------------------
 (*
- * Foundation contract model for k8s-crd-toolkit/workspace.Documents.
+ * Foundation contract model for k8s-crd-toolkit/workspace.Documents
+ * aligned to k8s-crd-toolkit v0.0.1-alpha.7 (workspace/documents.go).
  *
- * @go-contract: contracts/toolkit-design-8.md (Authoritative input lifecycle)
- * Models open overlays, monotonic cross-lifetime revisions, disk ReadTickets
- * (BeginRead / PublishRead / DiscardRead), Invalidate vs DiscardRead separation,
- * Close, and FileBytes / OpenBytes / Entries limits.
+ * Authoritative upstream semantics:
+ *   - Single monotonic `serial` counter serves Open, Change, and BeginRead.
+ *   - `admit(uri)` (Entries capacity check) runs BEFORE `ErrOverlay`.
+ *   - BeginRead allocates its candidate snapshot revision `serial + 1` at
+ *     read start and embeds it in the ReadTicket.
+ *   - PublishRead consumes a matching ticket unconditionally (even on
+ *     FileBytes ErrLimit) and publishes with the pre-allocated ticket serial.
  *)
 EXTENDS Naturals, FiniteSets
 
 \* State shape (record):
 \*   open      : [URI -> [present: BOOLEAN, rev: Nat, content: Content, size: Nat]]
 \*   pending   : [URI -> [active: BOOLEAN, ticket: Nat]]
-\*   nextRev   : Nat
-\*   nextTkt   : Nat
+\*   serial    : Nat (single monotonic counter; starts at 0, first allocated rev is 1)
 \*   openBytes : Nat
 
 DocsInit(URIs, EmptyContent) ==
     [ open      |-> [u \in URIs |-> [present |-> FALSE, rev |-> 0, content |-> EmptyContent, size |-> 0]],
       pending   |-> [u \in URIs |-> [active |-> FALSE, ticket |-> 0]],
-      nextRev   |-> 1,
-      nextTkt   |-> 1,
+      serial    |-> 0,
       openBytes |-> 0 ]
 
 DocsEntriesCount(d, URIs) ==
     Cardinality({u \in URIs : d.open[u].present \/ d.pending[u].active})
 
+\* admit(uri): returns TRUE iff uri is already tracked or entries < maxEntries.
+DocsAdmit(d, URIs, u, maxEntries) ==
+    d.open[u].present \/ d.pending[u].active \/ (DocsEntriesCount(d, URIs) < maxEntries)
+
 \* Open establishes an authoritative overlay and revokes earlier disk reads.
-\* Returns [ok: BOOLEAN, err: String, rev: Nat, docs: State]
+\* Error priority matches workspace/documents.go:63-75: admit (Entries) -> ErrOverlay -> FileBytes/OpenBytes.
 DocsOpen(d, URIs, u, content, sz, maxEntries, maxFileBytes, maxOpenBytes) ==
-    IF d.open[u].present THEN
+    IF ~DocsAdmit(d, URIs, u, maxEntries) THEN
+        [ok |-> FALSE, err |-> "ErrLimit", rev |-> 0, docs |-> d]
+    ELSE IF d.open[u].present THEN
         [ok |-> FALSE, err |-> "ErrOverlay", rev |-> 0, docs |-> d]
     ELSE IF sz > maxFileBytes \/ d.openBytes + sz > maxOpenBytes THEN
         [ok |-> FALSE, err |-> "ErrLimit", rev |-> 0, docs |-> d]
-    ELSE IF (~d.pending[u].active) /\ (DocsEntriesCount(d, URIs) >= maxEntries) THEN
-        [ok |-> FALSE, err |-> "ErrLimit", rev |-> 0, docs |-> d]
     ELSE
-        LET rev == d.nextRev
+        LET rev == d.serial + 1
             nd  == [d EXCEPT
                         !.open[u]    = [present |-> TRUE, rev |-> rev, content |-> content, size |-> sz],
                         !.pending[u] = [active |-> FALSE, ticket |-> 0],
-                        !.nextRev    = rev + 1,
+                        !.serial     = rev,
                         !.openBytes  = d.openBytes + sz]
         IN [ok |-> TRUE, err |-> "OK", rev |-> rev, docs |-> nd]
 
@@ -51,45 +57,42 @@ DocsChange(d, u, baseRev, content, sz, maxFileBytes, maxOpenBytes) ==
     ELSE IF sz > maxFileBytes \/ (d.openBytes - d.open[u].size + sz) > maxOpenBytes THEN
         [ok |-> FALSE, err |-> "ErrLimit", rev |-> 0, docs |-> d]
     ELSE
-        LET rev == d.nextRev
+        LET rev == d.serial + 1
             nd  == [d EXCEPT
                         !.open[u]   = [present |-> TRUE, rev |-> rev, content |-> content, size |-> sz],
-                        !.nextRev   = rev + 1,
+                        !.serial    = rev,
                         !.openBytes = d.openBytes - d.open[u].size + sz]
         IN [ok |-> TRUE, err |-> "OK", rev |-> rev, docs |-> nd]
 
-\* BeginRead reserves the newest disk read unless a buffer is open.
-\* Supersedes any earlier pending read for the same URI.
+\* BeginRead reserves the newest disk read and allocates its candidate revision
+\* from the single `serial` counter. Error priority: admit (Entries) -> ErrOverlay.
 DocsBeginRead(d, URIs, u, maxEntries) ==
-    IF d.open[u].present THEN
-        [ok |-> FALSE, err |-> "ErrOverlay", ticket |-> 0, docs |-> d]
-    ELSE IF (~d.pending[u].active) /\ (DocsEntriesCount(d, URIs) >= maxEntries) THEN
+    IF ~DocsAdmit(d, URIs, u, maxEntries) THEN
         [ok |-> FALSE, err |-> "ErrLimit", ticket |-> 0, docs |-> d]
+    ELSE IF d.open[u].present THEN
+        [ok |-> FALSE, err |-> "ErrOverlay", ticket |-> 0, docs |-> d]
     ELSE
-        LET tkt == d.nextTkt
+        LET tkt == d.serial + 1
             nd  == [d EXCEPT
                         !.pending[u] = [active |-> TRUE, ticket |-> tkt],
-                        !.nextTkt    = tkt + 1]
+                        !.serial     = tkt]
         IN [ok |-> TRUE, err |-> "OK", ticket |-> tkt, docs |-> nd]
 
-\* PublishRead consumes a matching ticket and allocates a monotonic revision.
-\* Note: even on FileBytes error, a valid ticket is consumed (contract line 425).
+\* PublishRead consumes a matching ticket unconditionally and publishes with
+\* the pre-allocated ticket serial (does NOT allocate a second serial).
 DocsPublishRead(d, u, ticket, sz, maxFileBytes) ==
-    IF d.open[u].present \/ ~d.pending[u].active \/ d.pending[u].ticket # ticket THEN
+    IF d.open[u].present \/ ~d.pending[u].active \/ ticket = 0 \/ d.pending[u].ticket # ticket THEN
         [ok |-> FALSE, err |-> "ErrStale", rev |-> 0, docs |-> d]
-    ELSE IF sz > maxFileBytes THEN
-        LET nd == [d EXCEPT !.pending[u] = [active |-> FALSE, ticket |-> 0]]
-        IN [ok |-> FALSE, err |-> "ErrLimit", rev |-> 0, docs |-> nd]
     ELSE
-        LET rev == d.nextRev
-            nd  == [d EXCEPT
-                        !.pending[u] = [active |-> FALSE, ticket |-> 0],
-                        !.nextRev    = rev + 1]
-        IN [ok |-> TRUE, err |-> "OK", rev |-> rev, docs |-> nd]
+        LET nd == [d EXCEPT !.pending[u] = [active |-> FALSE, ticket |-> 0]]
+        IN IF sz > maxFileBytes THEN
+               [ok |-> FALSE, err |-> "ErrLimit", rev |-> 0, docs |-> nd]
+           ELSE
+               [ok |-> TRUE, err |-> "OK", rev |-> ticket, docs |-> nd]
 
 \* DiscardRead releases ONLY a still-matching pending read; stale tickets do nothing.
 DocsDiscardRead(d, u, ticket) ==
-    IF d.pending[u].active /\ d.pending[u].ticket = ticket THEN
+    IF ~d.open[u].present /\ d.pending[u].active /\ ticket # 0 /\ d.pending[u].ticket = ticket THEN
         [released |-> TRUE,
          docs     |-> [d EXCEPT !.pending[u] = [active |-> FALSE, ticket |-> 0]]]
     ELSE
@@ -97,7 +100,8 @@ DocsDiscardRead(d, u, ticket) ==
 
 \* Invalidate revokes any pending disk read; open overlay remains authoritative.
 DocsInvalidate(d, u) ==
-    [d EXCEPT !.pending[u] = [active |-> FALSE, ticket |-> 0]]
+    IF d.open[u].present THEN d
+    ELSE [d EXCEPT !.pending[u] = [active |-> FALSE, ticket |-> 0]]
 
 \* Close releases the open overlay and revokes pending reads.
 DocsClose(d, u, EmptyContent) ==

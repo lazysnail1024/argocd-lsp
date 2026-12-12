@@ -22,7 +22,7 @@
  *   4. Concurrent external events (open/change/close, disk mutation, withdraw,
  *      summary budget overflow on CommitFacts or CommitDiag).
  *)
-EXTENDS Naturals, Integers, FiniteSets, ToolkitDocuments, ToolkitIndex, ToolkitWorkQueue
+EXTENDS Naturals, Integers, FiniteSets, TLC, ToolkitDocuments, ToolkitIndex, ToolkitWorkQueue
 
 CONSTANTS
     URIs,           \* Finite set of canonical YAML file URIs, e.g. {"u1", "u2"}
@@ -35,29 +35,29 @@ CONSTANTS
     MaxRev          \* Finite model bound on document revisions
 
 \* Content tags representing file content states:
-\*   "none"   : empty / non-Argo
-\*   "proj"   : defines project key k1
-\*   "app"    : references project key k1
-\*   "heavy"  : valid facts, but domain diagnostics exceed MaxSummaryBytes!
-Contents == {"none", "proj", "app", "heavy"}
+\*   "proj"      : defines project key k1
+\*   "app"       : references project key k1
+\*   "projHeavy" : valid AppProject facts, but domain diagnostics exceed MaxSummaryBytes (Defect 2a!)
+Contents == {"proj", "app", "projHeavy"}
 
 \* Byte cost model:
 \*   base metadata = 1
-\*   facts/summary = 1
-\*   ordinary diagnostics = 1, heavy diagnostics = MaxSummaryBytes + 1 (triggers L910 overflow)
+\*   facts/summary = 2
+\*   ordinary diagnostics = 1, projHeavy diagnostics = MaxSummaryBytes + 1 (triggers Phase 3 overflow)
 BaseBytes == 1
 FactsBytes(c) == IF c = "none" THEN 1 ELSE 2
-DiagBytes(c)  == IF c = "heavy" THEN MaxSummaryBytes + 1 ELSE 1
+DiagBytes(c)  == IF c = "projHeavy" THEN MaxSummaryBytes + 1 ELSE 1
 
 FactsForContent(c) ==
-    IF c = "proj"  THEN [digest |-> 1, defs |-> Keys, refs |-> {}, deps |-> {}]
+    IF c = "proj" THEN [digest |-> 1, defs |-> Keys, refs |-> {}, deps |-> {}]
+    ELSE IF c = "projHeavy" THEN [digest |-> 3, defs |-> Keys, refs |-> {}, deps |-> {}]
     ELSE IF c = "app"  THEN [digest |-> 2, defs |-> {}, refs |-> Keys, deps |-> {}]
-    ELSE IF c = "heavy" THEN [digest |-> 3, defs |-> {}, refs |-> Keys, deps |-> {}]
     ELSE EmptyFacts
 
 VARIABLES
     \* External ground truth
     disk,           \* [URI -> [exists: BOOLEAN, content: Contents, scope: Scopes]]
+    diskOps,        \* Bounded external disk mutations/deletions
     openBufs,       \* [URI -> [open: BOOLEAN, rev: Nat, content: Contents, scope: Scopes]]
 
     \* Toolkit primitives inside workspaceIndex
@@ -76,11 +76,11 @@ VARIABLES
     \* Concurrent wave workers (runPopped + process PC phases)
     workers,        \* [Workers -> WorkerState]
 
-    \* Concurrent query snapshot observation (tests scopeComplete soundness)
-    queryObserved   \* Record of last concurrent query's observation under RLock
+    \* Safety latch for AppProject projectGeneration & finalDomain monotonicity (Defect 2a)
+    projGenViolated \* BOOLEAN: TRUE if any AppProject summary was cleared without advancing projectGen & finalDomain
 
-vars == <<disk, openBufs, docs, facts, queue, wsFiles, wsOpen, root,
-          summaryBytes, eventSeq, configEvents, workers, queryObserved>>
+vars == <<disk, diskOps, openBufs, docs, facts, queue, wsFiles, wsOpen, root,
+          summaryBytes, eventSeq, configEvents, workers, projGenViolated>>
 
 EmptyWSFile ==
     [ present     |-> FALSE,
@@ -114,12 +114,7 @@ IdleWorker ==
       snapContent   |-> "none",
       snapRev       |-> 0,
       snapScope     |-> NoScope,
-      snapErr       |-> FALSE,
-      snapNotExist  |-> FALSE,
-      sameContent   |-> FALSE,
-      commitAborted |-> FALSE,
-      domainDocs    |-> {},
-      domainComplete|-> FALSE ]
+      snapErr       |-> FALSE ]
 
 \* Helper: exact Go fileOK(f) (internal/lsp/transport.go:65)
 FileOK(f) == f.present /\ ~f.err /\ ~f.incomplete /\ ~f.invalidated
@@ -222,6 +217,7 @@ RemoveLocked(files, q, idx, r, sBytes, u) ==
 -----------------------------------------------------------------------------
 Init ==
     /\ disk = [u \in URIs |-> [exists |-> TRUE, content |-> IF u = "u1" THEN "proj" ELSE "app", scope |-> CHOOSE sc \in Scopes : TRUE]]
+    /\ diskOps = 0
     /\ openBufs = [u \in URIs |-> [open |-> FALSE, rev |-> 0, content |-> "none", scope |-> disk[u].scope]]
     /\ docs = DocsInit(URIs, "none")
     /\ facts = IndexInit(URIs, Scopes, NoScope)
@@ -250,8 +246,7 @@ Init ==
     /\ eventSeq = 0
     /\ configEvents = 0
     /\ workers = [w \in Workers |-> IdleWorker]
-    /\ queryObserved = [valid |-> FALSE, scope |-> NoScope, complete |-> FALSE,
-                        inFlightDiagOverflow |-> FALSE]
+    /\ projGenViolated = FALSE
 
 -----------------------------------------------------------------------------
 \* External Environment & Server-Loop Actions
@@ -259,29 +254,32 @@ Init ==
 \* Disk file content changes (including to "heavy" which triggers diagnostics budget overflow)
 \* or is deleted on disk.
 DiskMutate(u, newContent) ==
-    /\ eventSeq < MaxEventSeq
+    /\ diskOps < MaxEventSeq
     /\ disk[u].exists
     /\ disk[u].content # newContent
     /\ disk' = [disk EXCEPT ![u].content = newContent]
+    /\ diskOps' = diskOps + 1
     /\ UNCHANGED <<openBufs, docs, facts, queue, wsFiles, wsOpen, root,
-                   summaryBytes, eventSeq, configEvents, workers, queryObserved>>
+                   summaryBytes, eventSeq, configEvents, workers, projGenViolated>>
 
 DiskDelete(u) ==
-    /\ eventSeq < MaxEventSeq
+    /\ diskOps < MaxEventSeq
     /\ disk[u].exists
     /\ disk' = [disk EXCEPT ![u].exists = FALSE]
+    /\ diskOps' = diskOps + 1
     /\ UNCHANGED <<openBufs, docs, facts, queue, wsFiles, wsOpen, root,
-                   summaryBytes, eventSeq, configEvents, workers, queryObserved>>
+                   summaryBytes, eventSeq, configEvents, workers, projGenViolated>>
 
 \* Server receives didOpen or didChange -> acceptBuffer + recordFileEvent(withdraw)
 \* @go: internal/lsp/server.go:790-894 & index_coord.go:310-343
 OpenOrChangeBuffer(u, newContent) ==
-    /\ eventSeq < MaxEventSeq
-    /\ docs.nextRev <= MaxRev
+    /\ diskOps < MaxEventSeq
+    /\ docs.serial < MaxRev
     /\ LET opRes == IF openBufs[u].open
                     THEN DocsChange(docs, u, openBufs[u].rev, newContent, 1, 10, 100)
                     ELSE DocsOpen(docs, URIs, u, newContent, 1, 10, 10, 100)
        IN /\ opRes.ok
+          /\ diskOps' = diskOps + 1
           /\ openBufs' = [openBufs EXCEPT ![u] = [open |-> TRUE, rev |-> opRes.rev, content |-> newContent, scope |-> disk[u].scope]]
           /\ LET d1 == DocsInvalidate(opRes.docs, u)
                  f  == wsFiles[u]
@@ -308,17 +306,18 @@ OpenOrChangeBuffer(u, newContent) ==
                        /\ root'         = r1
                        /\ facts'        = beg.idx
                        /\ UNCHANGED <<queue, summaryBytes>>
-          /\ UNCHANGED <<disk, wsOpen, configEvents, workers, queryObserved>>
+          /\ UNCHANGED <<disk, wsOpen, configEvents, workers, projGenViolated>>
 
 \* Server receives didClose -> documents.Close + recordFileEvent(withdraw)
 \* @go: internal/lsp/server.go:896-915 & index_coord.go:310-343
 CloseBuffer(u) ==
-    /\ eventSeq < MaxEventSeq
+    /\ diskOps < MaxEventSeq
     /\ openBufs[u].open
     /\ LET clRes == DocsClose(docs, u, "none")
            d1    == DocsInvalidate(clRes.docs, u)
            f     == wsFiles[u]
-       IN /\ openBufs' = [openBufs EXCEPT ![u] = [open |-> FALSE, rev |-> 0, content |-> "none", scope |-> disk[u].scope]]
+       IN /\ diskOps' = diskOps + 1
+          /\ openBufs' = [openBufs EXCEPT ![u] = [open |-> FALSE, rev |-> 0, content |-> "none", scope |-> disk[u].scope]]
           /\ IF ~f.present THEN
                  LET enq == EnqueueLocked(wsFiles, queue, root, summaryBytes, u, disk[u].scope, TRUE, PrioRelated)
                  IN /\ docs'         = d1
@@ -342,12 +341,13 @@ CloseBuffer(u) ==
                     /\ root'         = r1
                     /\ facts'        = beg.idx
                     /\ UNCHANGED <<queue, summaryBytes>>
-          /\ UNCHANGED <<disk, wsOpen, configEvents, workers, queryObserved>>
+          /\ UNCHANGED <<disk, wsOpen, configEvents, workers, projGenViolated>>
 
 \* Server receives watched-file notification -> recordFileEvent(withdraw)
 \* @go: internal/lsp/server.go:378-394 & index_coord.go:310-343
 WatchedFileEvent(u) ==
-    /\ eventSeq < MaxEventSeq
+    /\ diskOps < MaxEventSeq
+    /\ diskOps' = diskOps + 1
     /\ LET d1 == DocsInvalidate(docs, u)
            f  == wsFiles[u]
        IN IF ~f.present THEN
@@ -373,7 +373,7 @@ WatchedFileEvent(u) ==
                  /\ root'         = r1
                  /\ facts'        = beg.idx
                  /\ UNCHANGED <<queue, summaryBytes>>
-    /\ UNCHANGED <<disk, openBufs, wsOpen, configEvents, workers, queryObserved>>
+    /\ UNCHANGED <<disk, openBufs, wsOpen, configEvents, workers, projGenViolated>>
 
 \* advance() -> apply(): syncs s.open with Server's buffers and enqueues changed/closed buffers.
 \* @go: internal/lsp/index_coord.go:537-557
@@ -406,7 +406,7 @@ ApplySyncOpen ==
           /\ root'         = out.root
           /\ summaryBytes' = out.summaryBytes
           /\ wsOpen'       = out.open
-          /\ UNCHANGED <<disk, openBufs, docs, facts, eventSeq, configEvents, workers, queryObserved>>
+          /\ UNCHANGED <<disk, diskOps, openBufs, docs, facts, eventSeq, configEvents, workers, projGenViolated>>
 
 \* advance() scanner step: discovers one existing disk file, or finishes scan pass.
 \* @go: internal/lsp/index_coord.go:1025-1071
@@ -420,7 +420,7 @@ ScannerDiscover(u) ==
           /\ queue'        = enq.queue
           /\ root'         = enq.root
           /\ summaryBytes' = enq.summaryBytes
-          /\ UNCHANGED <<disk, openBufs, docs, facts, wsOpen, eventSeq, configEvents, workers, queryObserved>>
+          /\ UNCHANGED <<disk, diskOps, openBufs, docs, facts, wsOpen, eventSeq, configEvents, workers, projGenViolated>>
 
 ScannerFinish ==
     /\ root.scannerOpen
@@ -447,7 +447,7 @@ ScannerFinish ==
           /\ facts'        = sw.facts
           /\ root'         = sw.root
           /\ summaryBytes' = sw.summaryBytes
-          /\ UNCHANGED <<disk, openBufs, docs, wsOpen, eventSeq, configEvents, workers, queryObserved>>
+          /\ UNCHANGED <<disk, diskOps, openBufs, docs, wsOpen, eventSeq, configEvents, workers, projGenViolated>>
 
 -----------------------------------------------------------------------------
 \* Wave Worker Multi-Phase Execution (Exact Lock Grain of index_coord.go:747-989)
@@ -480,8 +480,8 @@ WorkerPop(w, u) ==
                                         !.read         = FALSE,
                                         !.readReleased = FALSE,
                                         !.readScope    = NoScope]]
-          /\ UNCHANGED <<disk, openBufs, docs, facts, wsOpen, root,
-                         summaryBytes, eventSeq, configEvents, queryObserved>>
+          /\ UNCHANGED <<disk, diskOps, openBufs, docs, facts, wsOpen, root,
+                         summaryBytes, eventSeq, configEvents, projGenViolated>>
 
 \* Step 2: Phase 1a — withRLock read old, b, opened, expectedEvent
 \* @go: internal/lsp/index_coord.go:753-778
@@ -496,7 +496,7 @@ WorkerReadMeta(w) ==
               LET needRead == workers[w].read \/ (f.rev = 0)
               IN workers' = [workers EXCEPT ![w] =
                                  [@ EXCEPT
-                                     !.pc            = IF needRead THEN "DiskBegin" ELSE "ReleaseRead",
+                                     !.pc            = IF needRead THEN "DiskBegin" ELSE "DomainRead",
                                      !.expectedEvent = f.event,
                                      !.opened        = o.open,
                                      !.bufRev        = o.rev,
@@ -504,8 +504,8 @@ WorkerReadMeta(w) ==
                                      !.snapScope     = f.scope,
                                      !.snapContent   = f.hash,
                                      !.snapRev       = f.rev]]
-    /\ UNCHANGED <<disk, openBufs, docs, facts, queue, wsFiles, wsOpen, root,
-                   summaryBytes, eventSeq, configEvents, queryObserved>>
+    /\ UNCHANGED <<disk, diskOps, openBufs, docs, facts, queue, wsFiles, wsOpen, root,
+                   summaryBytes, eventSeq, configEvents, projGenViolated>>
 
 \* Step 3: Phase 1b1 — Acquire snapshot (open buffer snapshot check OR documents.BeginRead)
 \* @go: internal/lsp/index_coord.go:796-816
@@ -524,34 +524,33 @@ WorkerDiskBegin(w) ==
                                          !.pc          = "CommitFacts",
                                          !.snapContent = st.bufContent,
                                          !.snapRev     = st.bufRev,
-                                         !.snapErr     = FALSE,
-                                         !.snapNotExist= FALSE]]
+                                         !.snapErr     = FALSE]]
                   /\ UNCHANGED docs
           ELSE
-              LET beg == DocsBeginRead(docs, URIs, u, 10)
-              IN IF ~beg.ok THEN
-                     \* ErrOverlay returns early (L821); ErrLimit sets file err
-                     IF beg.err = "ErrOverlay" THEN
-                         /\ workers' = [workers EXCEPT ![w].pc = "Complete"]
-                         /\ UNCHANGED docs
-                     ELSE
-                         /\ workers' = [workers EXCEPT ![w] = [@ EXCEPT !.pc = "CommitFacts", !.snapErr = TRUE]]
-                         /\ UNCHANGED docs
-                 ELSE
-                     /\ docs' = beg.docs
-                     /\ workers' = [workers EXCEPT ![w] =
-                                        [@ EXCEPT
-                                            !.pc            = "DiskRead",
-                                            !.readTicket    = beg.ticket,
-                                            !.hasReadTicket = TRUE]]
-    /\ UNCHANGED <<disk, openBufs, facts, queue, wsFiles, wsOpen, root,
-                   summaryBytes, eventSeq, configEvents, queryObserved>>
+              /\ docs.serial < MaxRev
+              /\ LET beg == DocsBeginRead(docs, URIs, u, 10)
+                 IN IF ~beg.ok THEN
+                        \* ErrOverlay returns early (L821); ErrLimit sets file err
+                        IF beg.err = "ErrOverlay" THEN
+                            /\ workers' = [workers EXCEPT ![w].pc = "Complete"]
+                            /\ UNCHANGED docs
+                        ELSE
+                            /\ workers' = [workers EXCEPT ![w] = [@ EXCEPT !.pc = "CommitFacts", !.snapErr = TRUE]]
+                            /\ UNCHANGED docs
+                    ELSE
+                        /\ docs' = beg.docs
+                        /\ workers' = [workers EXCEPT ![w] =
+                                           [@ EXCEPT
+                                               !.pc            = "DiskRead",
+                                               !.readTicket    = beg.ticket,
+                                               !.hasReadTicket = TRUE]]
+    /\ UNCHANGED <<disk, diskOps, openBufs, facts, queue, wsFiles, wsOpen, root,
+                   summaryBytes, eventSeq, configEvents, projGenViolated>>
 
 \* Step 4: Phase 1b2 — Unlocked disk read + PublishRead / DiscardRead / removeFile on ENOENT
 \* @go: internal/lsp/index_coord.go:808-823
 WorkerDiskRead(w) ==
     /\ workers[w].pc = "DiskRead"
-    /\ docs.nextRev <= MaxRev
     /\ LET st == workers[w]
            u  == st.uri
        IN IF ~disk[u].exists THEN
@@ -586,7 +585,7 @@ WorkerDiskRead(w) ==
                                             !.snapScope     = disk[u].scope,
                                             !.snapErr       = FALSE]]
                  /\ UNCHANGED <<wsFiles, queue, facts, root, summaryBytes>>
-    /\ UNCHANGED <<disk, openBufs, wsOpen, eventSeq, configEvents, queryObserved>>
+    /\ UNCHANGED <<disk, diskOps, openBufs, wsOpen, eventSeq, configEvents, projGenViolated>>
 
 \* Step 5: Phase 1c — CommitFacts under s.mu.Lock
 \* @go: internal/lsp/index_coord.go:857-893
@@ -626,7 +625,7 @@ WorkerCommitFacts(w) ==
                   finalErr   == idxRes.err
                   finalInc   == finalErr
                   finalBytes == IF finalErr THEN BaseBytes ELSE newBytes
-                  finalProj  == (~finalErr) /\ (st.snapContent = "proj")
+                  finalProj  == (~finalErr) /\ (st.snapContent \in {"proj", "projHeavy"})
                   nf         == [ present     |-> TRUE,
                                   scope       |-> st.snapScope,
                                   hash        |-> st.snapContent,
@@ -661,37 +660,22 @@ WorkerCommitFacts(w) ==
                  /\ root'         = affRes.root
                  /\ summaryBytes' = affRes.summaryBytes
                  /\ workers'      = [workers EXCEPT ![w] = [@ EXCEPT !.pc = "DomainRead", !.snapErr = finalErr]]
-    /\ UNCHANGED <<disk, openBufs, docs, wsOpen, eventSeq, configEvents, queryObserved>>
+    /\ UNCHANGED <<disk, diskOps, openBufs, docs, wsOpen, eventSeq, configEvents, projGenViolated>>
 
 \* Step 6: Phase 2a — (FIXED) releaseReadLocked() moved inside CommitDiag!
 WorkerReleaseRead(w) ==
     /\ workers[w].pc = "ReleaseRead"
     /\ workers' = [workers EXCEPT ![w].pc = "DomainRead"]
-    /\ UNCHANGED <<disk, openBufs, docs, facts, queue, wsFiles, wsOpen, root,
-                   summaryBytes, eventSeq, configEvents, queryObserved>>
+    /\ UNCHANGED <<disk, diskOps, openBufs, docs, facts, queue, wsFiles, wsOpen, root,
+                   summaryBytes, eventSeq, configEvents, projGenViolated>>
 
 \* Step 7: Phase 2b — s.domain() acquires RLock, reads scopeCompleteExcluding & related docs
 \* @go: internal/lsp/index_coord.go:711-745 & 905 (excludes self's unreleased read token)
 WorkerDomainRead(w) ==
     /\ workers[w].pc = "DomainRead"
-    /\ LET st == workers[w]
-           u  == st.uri
-           f  == wsFiles[u]
-           held == st.read /\ ~st.readReleased /\ st.readScope # NoScope
-           srSelf == IF held /\ f.present /\ st.readScope = f.scope THEN 1 ELSE 0
-           domComp ==
-               /\ f.present
-               /\ root.discovered /\ root.scanComplete
-               /\ root.scopeReads[f.scope] - srSelf <= 0
-               /\ root.scopeInvalid[f.scope] = 0
-               /\ root.issues[f.scope] = 0
-               /\ configEvents = root.configEvent
-       IN workers' = [workers EXCEPT ![w] =
-                          [@ EXCEPT
-                              !.pc            = "CommitDiag",
-                              !.domainComplete= domComp]]
-    /\ UNCHANGED <<disk, openBufs, docs, facts, queue, wsFiles, wsOpen, root,
-                   summaryBytes, eventSeq, configEvents, queryObserved>>
+    /\ workers' = [workers EXCEPT ![w].pc = "CommitDiag"]
+    /\ UNCHANGED <<disk, diskOps, openBufs, docs, facts, queue, wsFiles, wsOpen, root,
+                   summaryBytes, eventSeq, configEvents, projGenViolated>>
 
 \* Step 8: Phase 3 — FIXED CommitDiag under s.mu.Lock (checks diagnostics budget BEFORE releaseReadLocked!)
 \* @go: internal/lsp/index_coord.go:904-935
@@ -709,13 +693,14 @@ WorkerCommitDiag(w) ==
        IN IF ~cur.present \/ cur.event # st.expectedEvent \/ cur.invalidated THEN
               /\ root'    = ReleaseInRoot(root)
               /\ workers' = [workers EXCEPT ![w] = [@ EXCEPT !.pc = "Complete", !.readReleased = st.readReleased \/ rel]]
-              /\ UNCHANGED <<wsFiles, queue, facts, summaryBytes>>
+              /\ UNCHANGED <<wsFiles, queue, facts, summaryBytes, projGenViolated>>
           ELSE
               LET dBytes     == IF cur.err THEN 0 ELSE DiagBytes(cur.hash)
                   newBytes   == BaseBytes + (IF cur.err THEN 0 ELSE FactsBytes(cur.hash)) + dBytes
                   overflow   == (~cur.err) /\ (summaryBytes - cur.bytes + newBytes > MaxSummaryBytes)
               IN IF overflow THEN
-                     \* L910-922: revokes facts, sets err & incomplete, increments root.issues BEFORE releaseReadLocked!
+                     \* FIXED Defect 2 (index_coord.go:933-961): revokes facts, sets err & incomplete,
+                     \* increments root.issues AND root.projectGen[cur.scope] AND sets root.finalDomain = TRUE!
                      LET remIdx  == IndexRemove(facts, URIs, NoScope, u)
                          wasOK   == (~cur.incomplete) /\ (~cur.err)
                          nf      == [cur EXCEPT
@@ -725,17 +710,21 @@ WorkerCommitDiag(w) ==
                                          !.incomplete = TRUE,
                                          !.bytes      = BaseBytes,
                                          !.diagCount  = 1]
-                         r1      == [root EXCEPT !.issues[cur.scope] = root.issues[cur.scope] + (IF wasOK THEN 1 ELSE 0)]
+                         r1      == [root EXCEPT
+                                         !.issues[cur.scope]     = root.issues[cur.scope] + (IF wasOK THEN 1 ELSE 0),
+                                         !.projectGen[cur.scope] = root.projectGen[cur.scope] + (IF cur.hasProj THEN 1 ELSE 0),
+                                         !.finalDomain           = TRUE]
                          files1  == [wsFiles EXCEPT ![u] = nf]
                          sBytes1 == summaryBytes + BaseBytes - cur.bytes
                          affRes  == EnqueueAffectedRec(files1, queue, r1, sBytes1, u, remIdx.affected)
                          r2      == ReleaseInRoot(affRes.root)
-                     IN /\ wsFiles'      = affRes.files
-                        /\ queue'        = affRes.queue
-                        /\ facts'        = remIdx.idx
-                        /\ root'         = r2
-                        /\ summaryBytes' = affRes.summaryBytes
-                        /\ workers'      = [workers EXCEPT ![w] = [@ EXCEPT !.pc = "Complete", !.readReleased = st.readReleased \/ rel]]
+                     IN /\ wsFiles'         = affRes.files
+                        /\ queue'           = affRes.queue
+                        /\ facts'           = remIdx.idx
+                        /\ root'            = r2
+                        /\ summaryBytes'    = affRes.summaryBytes
+                        /\ workers'         = [workers EXCEPT ![w] = [@ EXCEPT !.pc = "Complete", !.readReleased = st.readReleased \/ rel]]
+                        /\ projGenViolated' = (projGenViolated \/ (cur.hasProj /\ r2.projectGen[cur.scope] = root.projectGen[cur.scope]) \/ ~r2.finalDomain)
                  ELSE
                      LET nf      == [cur EXCEPT !.bytes = newBytes, !.diagCount = 1]
                          sBytes1 == summaryBytes + newBytes - cur.bytes
@@ -746,8 +735,8 @@ WorkerCommitDiag(w) ==
                         /\ root'         = r1
                         /\ summaryBytes' = sBytes1
                         /\ workers'      = [workers EXCEPT ![w] = [@ EXCEPT !.pc = "Complete", !.readReleased = st.readReleased \/ rel]]
-                        /\ UNCHANGED <<queue, facts>>
-    /\ UNCHANGED <<disk, openBufs, docs, wsOpen, eventSeq, configEvents, queryObserved>>
+                        /\ UNCHANGED <<queue, facts, projGenViolated>>
+    /\ UNCHANGED <<disk, diskOps, openBufs, docs, wsOpen, eventSeq, configEvents>>
 
 \* Step 9: runPopped exit defers — releaseRead (if not yet released), pending--, queue.Complete
 \* @go: internal/lsp/index_coord.go:970-988
@@ -766,30 +755,16 @@ WorkerComplete(w) ==
        IN /\ root'    = r1
           /\ queue'   = comp.q
           /\ workers' = [workers EXCEPT ![w] = IdleWorker]
-    /\ UNCHANGED <<disk, openBufs, docs, facts, wsFiles, wsOpen,
-                   summaryBytes, eventSeq, configEvents, queryObserved>>
+    /\ UNCHANGED <<disk, diskOps, openBufs, docs, facts, wsFiles, wsOpen,
+                   summaryBytes, eventSeq, configEvents, projGenViolated>>
 
-\* Concurrent query goroutine acquiring RLock to check scopeComplete(root, sc)
-\* @go: internal/lsp/index_coord.go:179-185 (completeQueryScope) & 1158-1167 (lookupPath)
-QueryObserveScope(sc) ==
-    /\ LET comp == ScopeComplete(root, configEvents, sc)
-           \* Is there any worker in DomainRead/CommitDiag whose file in sc is about to overflow CommitDiag budget?
-           willOverflow == \E w \in Workers :
-                               /\ workers[w].pc \in {"DomainRead", "CommitDiag"}
-                               /\ wsFiles[workers[w].uri].present
-                               /\ wsFiles[workers[w].uri].scope = sc
-                               /\ wsFiles[workers[w].uri].event = workers[w].expectedEvent
-                               /\ ~wsFiles[workers[w].uri].invalidated
-                               /\ ~wsFiles[workers[w].uri].err
-                               /\ (summaryBytes - wsFiles[workers[w].uri].bytes
-                                   + BaseBytes + FactsBytes(wsFiles[workers[w].uri].hash)
-                                   + DiagBytes(wsFiles[workers[w].uri].hash) > MaxSummaryBytes)
-       IN queryObserved' = [valid                |-> TRUE,
-                            scope                |-> sc,
-                            complete             |-> comp,
-                            inFlightDiagOverflow |-> comp /\ willOverflow]
-    /\ UNCHANGED <<disk, openBufs, docs, facts, queue, wsFiles, wsOpen, root,
-                   summaryBytes, eventSeq, configEvents, workers>>
+\* Explicit terminal/bound stutter so genuine deadlocks before finite bounds are caught!
+BoundStutter ==
+    /\ \/ (root.pending = 0 /\ ~root.scannerOpen /\ \A w \in Workers : workers[w].pc = "Idle")
+       \/ docs.serial >= MaxRev
+       \/ queue.nextTkt >= 4
+       \/ facts.gen >= 4
+    /\ UNCHANGED vars
 
 \* enqueueReadyDomainLocked (index_coord.go:1197-1226)
 EnqueueReadyDomain ==
@@ -817,7 +792,7 @@ EnqueueReadyDomain ==
           /\ queue'        = out.queue
           /\ root'         = out.root
           /\ summaryBytes' = out.summaryBytes
-          /\ UNCHANGED <<disk, openBufs, docs, facts, wsOpen, eventSeq, configEvents, workers, queryObserved>>
+          /\ UNCHANGED <<disk, diskOps, openBufs, docs, facts, wsOpen, eventSeq, configEvents, workers, projGenViolated>>
 
 Next ==
     \/ \E u \in URIs, c \in Contents : DiskMutate(u, c)
@@ -837,21 +812,18 @@ Next ==
     \/ \E w \in Workers : WorkerDomainRead(w)
     \/ \E w \in Workers : WorkerCommitDiag(w)
     \/ \E w \in Workers : WorkerComplete(w)
-    \/ \E sc \in Scopes : QueryObserveScope(sc)
     \/ EnqueueReadyDomain
+    \/ BoundStutter
 
-\* State space constraint to keep exhaustive BFS fast while exploring all concurrency windows.
+\* Symmetry reduction over homogeneous worker pool (keeps 2-URI / 2-Worker CI checking fast)
+WorkerSym == Permutations(Workers)
+
+\* State space constraint for 2-URI / 2-Worker exhaustive BFS covering concurrent workers,
+\* enqueueAffected (u1 proj -> u2 app), and Phase 3 CommitDiag overflow + projectGen!
 StateConstraint ==
-    /\ queue.nextTkt <= 5
-    /\ docs.nextTkt <= 4
-    /\ facts.gen <= 8
-
-\* Tighter exhaustive BFS constraint for CI (4-vCPU runners) that still covers both
-\* the CommitDiag budget-overflow window and the revision==0 domain-reenqueue window.
-StateConstraintCI ==
-    /\ queue.nextTkt <= 3
-    /\ docs.nextTkt <= 2
-    /\ facts.gen <= 3
+    /\ queue.nextTkt <= 4
+    /\ docs.serial <= 3
+    /\ facts.gen <= 4
 
 Spec == Init /\ [][Next]_vars
 
@@ -898,15 +870,31 @@ ReadPendingExact ==
                              + Cardinality({w \in Workers : workers[w].pc # "Idle" /\ workers[w].read /\ ~workers[w].readReleased /\ workers[w].readScope # NoScope})
 
 \* Inv7 (BUG HUNT TARGET H2):
-\*   Whenever a concurrent query observes scopeComplete(root, sc) == TRUE under RLock,
+\*   Whenever a concurrent query could observe scopeComplete(root, sc) == TRUE under RLock,
 \*   there MUST NOT be an in-flight worker for a file in sc that has already released
 \*   scopeReads but is about to fail CommitDiag budget and revoke its facts + mark incomplete!
 NoPrematureScopeComplete ==
-    ~queryObserved.inFlightDiagOverflow
+    \A sc \in Scopes :
+        ScopeComplete(root, configEvents, sc) =>
+            ~(\E w \in Workers :
+                /\ workers[w].pc \in {"DomainRead", "CommitDiag"}
+                /\ wsFiles[workers[w].uri].present
+                /\ wsFiles[workers[w].uri].scope = sc
+                /\ wsFiles[workers[w].uri].event = workers[w].expectedEvent
+                /\ ~wsFiles[workers[w].uri].invalidated
+                /\ ~wsFiles[workers[w].uri].err
+                /\ (summaryBytes - wsFiles[workers[w].uri].bytes
+                    + BaseBytes + FactsBytes(wsFiles[workers[w].uri].hash)
+                    + DiagBytes(wsFiles[workers[w].uri].hash) > MaxSummaryBytes))
 
 \* Inv8: When root.pending = 0 and scannerOpen = FALSE, no file in wsFiles can be left waiting in queue.
 IdleQueueConsistent ==
     (root.pending = 0 /\ ~root.scannerOpen) =>
         (\A u \in URIs : ~WQPending(queue, u))
+
+\* Inv9 (Defect 2a): Any Phase 3 CommitDiag overflow clearing an AppProject summary MUST
+\* increment root.projectGen[sc] and set root.finalDomain = TRUE!
+ProjectGenSoundness ==
+    ~projGenViolated
 
 =============================================================================

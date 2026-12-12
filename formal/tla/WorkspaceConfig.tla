@@ -1,43 +1,43 @@
 -------------------------- MODULE WorkspaceConfig ---------------------------
 (*
- * Faithful TLA+ model of:
- *   1. Multi-root longest-prefix ownership & scope selection
- *      @go: internal/workspace/load.go:43-51 (Owner), 643-689 (selectFile)
- *      @go: internal/workspace/config.go:84-190 (loadConfig target precedence)
- *   2. Concurrent SchemaCache singleflight + LRU bounded cache
- *      @go: internal/analysis/schema.go:78-152 (SchemaCache.get, insertLocked)
- *   3. CLI exit-code state machine
- *      @go: internal/cli/cmd_check.go:190-210
+ * Faithful TLA+ model of concurrent SchemaCache singleflight + LRU bounded cache
+ * including CompatibilityAnalyzer.prepared() direct insertLocked under c.mu.Lock.
+ *
+ * @go: internal/analysis/schema.go:78-152 (SchemaCache.get, moveFront, insertLocked)
+ * @go: internal/analysis/compatibility.go:33-53 (CompatibilityAnalyzer.prepared direct insertLocked)
  *
  * Verifies:
- *   - Multi-root Owner uniqueness & longest-prefix determinism
- *   - SchemaCache LRU capacity bound, singleflight leader handoff on cancellation,
- *     and liveness (every non-canceled caller eventually completes without deadlock!).
+ *   - SchemaCache LRU capacity bound & key uniqueness even under concurrent
+ *     CompatibilityAnalyzer.prepared direct insertLocked calls.
+ *   - Singleflight mutual exclusion (at most one compiling leader per key).
+ *   - NoSpuriousCancel (no caller sees DoneCancel unless its own ctx was canceled).
+ *   - Liveness: AllCallersTerminate (every caller terminates without stuck waiters).
+ *
+ * Note: Multi-root longest-prefix Owner() order-independence is verified directly
+ * in Go (internal/workspace/formal_conformance_test.go).
  *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
-    Callers,        \* e.g. {"c1", "c2", "c3"}
+    Callers,        \* e.g. {"c1", "c2"}
     SchemaKeys,     \* e.g. {"k1", "k2"}
     MaxCacheEntries \* e.g. 1 (forces LRU eviction on every distinct key!)
 
 VARIABLES
-    \* SchemaCache state (internal/analysis/schema.go:245-250)
+    \* SchemaCache state (internal/analysis/schema.go:78-152)
     entries,        \* Seq of keys (LRU order, front = index 1, Len <= MaxCacheEntries)
-    inflight,       \* [SchemaKeys -> [active: BOOLEAN, leader: Callers \cup {"NONE"}, done: BOOLEAN, err: {"none","cancel","fatal"}]]
+    inflight,       \* [SchemaKeys -> [active: BOOLEAN, leader: Callers \cup {"NONE"}, id: Nat]]
 
     \* Caller goroutines calling SchemaCache.get(ctx, key)
     cPC,            \* [Callers -> "Idle" | "Compiling" | "Waiting" | "DoneOK" | "DoneCancel" | "DoneFatal"]
     cKey,           \* [Callers -> SchemaKeys]
     cCtxCanceled,   \* [Callers -> BOOLEAN]
-    cFlightId,      \* [Callers -> Nat] (which flight instance the waiter is waiting on!)
-    flightSeq,      \* [SchemaKeys -> Nat] (monotonic flight counter per key)
+    cFlightId,      \* [Callers -> Nat]
+    flightSeq,      \* [SchemaKeys -> Nat]
     flightResult,   \* [SchemaKeys -> [1..4 -> [done: BOOLEAN, err: {"none","cancel","fatal"}]]]
+    compatInserts   \* Bounded count of CompatibilityAnalyzer.prepared direct insertLocked calls
 
-    \* Multi-root & target precedence check (static invariants over finite domain)
-    rootOrderPerm   \* {"outerFirst", "innerFirst"}
-
-vars == <<entries, inflight, cPC, cKey, cCtxCanceled, cFlightId, flightSeq, flightResult, rootOrderPerm>>
+vars == <<entries, inflight, cPC, cKey, cCtxCanceled, cFlightId, flightSeq, flightResult, compatInserts>>
 
 InSeq(seq, x) == \E i \in 1..Len(seq) : seq[i] = x
 
@@ -64,7 +64,7 @@ Init ==
     /\ cFlightId = [c \in Callers |-> 0]
     /\ flightSeq = [k \in SchemaKeys |-> 0]
     /\ flightResult = [k \in SchemaKeys |-> [i \in 1..4 |-> [done |-> FALSE, err |-> "none"]]]
-    /\ rootOrderPerm \in {"outerFirst", "innerFirst"}
+    /\ compatInserts = 0
 
 \* Caller enters SchemaCache.get() and acquires c.mu.Lock (schema.go:97-126)
 CallerEnter(c) ==
@@ -90,32 +90,38 @@ CallerEnter(c) ==
                     /\ cFlightId' = [cFlightId EXCEPT ![c] = nid]
                     /\ cPC'       = [cPC EXCEPT ![c] = "Compiling"]
                     /\ UNCHANGED entries
-    /\ UNCHANGED <<cKey, cCtxCanceled, flightResult, rootOrderPerm>>
+    /\ UNCHANGED <<cKey, cCtxCanceled, flightResult, compatInserts>>
+
+\* CompatibilityAnalyzer.prepared() directly acquires c.mu.Lock and calls insertLocked(k)
+\* concurrently with in-flight singleflight compilations (compatibility.go:46-48).
+CompatDirectInsert(k) ==
+    /\ compatInserts < 2
+    /\ entries'       = InsertLRU(entries, k)
+    /\ compatInserts' = compatInserts + 1
+    /\ UNCHANGED <<inflight, cPC, cKey, cCtxCanceled, cFlightId, flightSeq, flightResult>>
 
 \* Caller's context gets canceled asynchronously (can happen while Idle, Compiling, or Waiting)
 CallerCancelCtx(c) ==
     /\ ~cCtxCanceled[c]
     /\ cPC[c] \in {"Idle", "Compiling", "Waiting"}
     /\ cCtxCanceled' = [cCtxCanceled EXCEPT ![c] = TRUE]
-    /\ UNCHANGED <<entries, inflight, cPC, cKey, cFlightId, flightSeq, flightResult, rootOrderPerm>>
+    /\ UNCHANGED <<entries, inflight, cPC, cKey, cFlightId, flightSeq, flightResult, compatInserts>>
 
 \* Leader finishes loadAndCompileSchema(ctx, ...) and publishes result under c.mu.Lock (schema.go:127-136)
 LeaderFinish(c, outcome) ==
     /\ cPC[c] = "Compiling"
     /\ outcome \in {"none", "cancel", "fatal"}
-    \* Cancel outcome requires leader's ctx canceled; if ctx already canceled, outcome may be "none" or "cancel"
     /\ (outcome = "cancel") => cCtxCanceled[c]
     /\ LET k   == cKey[c]
            fid == cFlightId[c]
        IN /\ flightResult' = [flightResult EXCEPT ![k][fid] = [done |-> TRUE, err |-> outcome]]
           /\ inflight'     = [inflight EXCEPT ![k] = [active |-> FALSE, leader |-> "NONE", id |-> 0]]
           /\ entries'      = IF outcome = "none" THEN InsertLRU(entries, k) ELSE entries
-          \* Line 136: return prepared, cmp.Or(e, ctx.Err())!
           /\ cPC'          = [cPC EXCEPT ![c] =
                                   IF outcome = "fatal" THEN "DoneFatal"
                                   ELSE IF outcome = "cancel" \/ cCtxCanceled[c] THEN "DoneCancel"
                                   ELSE "DoneOK"]
-    /\ UNCHANGED <<cKey, cCtxCanceled, cFlightId, flightSeq, rootOrderPerm>>
+    /\ UNCHANGED <<cKey, cCtxCanceled, cFlightId, flightSeq, compatInserts>>
 
 \* Waiter wakes up on <-fl.done OR <-ctx.Done() (schema.go:107-122)
 WaiterWake(c) ==
@@ -131,11 +137,10 @@ WaiterWake(c) ==
                   ELSE IF fr.err = "fatal" THEN
                       cPC' = [cPC EXCEPT ![c] = "DoneFatal"]
                   ELSE
-                      \* Leader canceled; waiter retries the loop! (schema.go:119)
                       cPC' = [cPC EXCEPT ![c] = "Idle"] )
           \/ ( /\ cCtxCanceled[c]
                /\ cPC' = [cPC EXCEPT ![c] = "DoneCancel"] )
-    /\ UNCHANGED <<entries, inflight, cKey, cCtxCanceled, cFlightId, flightSeq, flightResult, rootOrderPerm>>
+    /\ UNCHANGED <<entries, inflight, cKey, cCtxCanceled, cFlightId, flightSeq, flightResult, compatInserts>>
 
 DoneStutter ==
     /\ \A c \in Callers : cPC[c] \in {"DoneOK", "DoneCancel", "DoneFatal"}
@@ -143,6 +148,7 @@ DoneStutter ==
 
 Next ==
     \/ \E c \in Callers : CallerEnter(c)
+    \/ \E k \in SchemaKeys : CompatDirectInsert(k)
     \/ \E c \in Callers : CallerCancelCtx(c)
     \/ \E c \in Callers, o \in {"none", "cancel", "fatal"} : LeaderFinish(c, o)
     \/ \E c \in Callers : WaiterWake(c)
@@ -158,21 +164,17 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 -----------------------------------------------------------------------------
 \* INVARIANTS & LIVENESS
 
-\* Inv1: LRU cache never exceeds MaxCacheEntries and has no duplicate keys.
 CacheBoundedAndUnique ==
     /\ Len(entries) <= MaxCacheEntries
     /\ \A i, j \in 1..Len(entries) : i # j => entries[i] # entries[j]
 
-\* Inv2: At most one leader compiling any single key at a time (singleflight mutual exclusion).
 SingleflightUniqueLeader ==
     \A k \in SchemaKeys :
         Cardinality({c \in Callers : cPC[c] = "Compiling" /\ cKey[c] = k}) <= 1
 
-\* Inv3: No caller ever sees DoneCancel if its own context was NEVER canceled!
 NoSpuriousCancel ==
     \A c \in Callers : (cPC[c] = "DoneCancel") => cCtxCanceled[c]
 
-\* Liveness: Every caller eventually terminates (no stuck waiter when leader cancels!).
 AllCallersTerminate ==
     <>(\A c \in Callers : cPC[c] \in {"DoneOK", "DoneCancel", "DoneFatal"})
 
