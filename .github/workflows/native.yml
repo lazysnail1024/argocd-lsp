@@ -99,7 +99,7 @@ jobs:
           go run -mod=readonly ./tools/devtool lint-repo
           go run -mod=readonly ./tools/devtool compat-metadata --check
           go test -mod=readonly -count=1 ./internal/assets ./internal/analysis ./internal/applog ./internal/cli ./tools/...
-          go test -mod=readonly -race -count=1 ./internal/lsp ./internal/workspace
+          go test -mod=readonly -race -count=1 ./internal/lsp ./internal/rendercache ./internal/workspace
       - name: Execute full Go hybrid E2E suite (catalog, LSP, Helm 3/4, processes, packaging)
         shell: bash
         env:
@@ -213,6 +213,59 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  formal-tla:
+    name: Formal TLA+ verification (SANY2 + TLC)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: '0'
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+          check-latest: false
+          cache: true
+      - name: Download and verify Go modules
+        shell: bash
+        run: go mod download && go mod verify
+      - name: Install checksum-pinned TLA+ toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${JAVA_HOME_21_X64:-}" && -x "${JAVA_HOME_21_X64}/bin/java" ]]; then
+            echo "JAVA_BIN=${JAVA_HOME_21_X64}/bin/java" >> "$GITHUB_ENV"
+            "${JAVA_HOME_21_X64}/bin/java" -version
+          else
+            java -version
+          fi
+          cache_dir="${HOME}/.cache/argocd-lsp-tla"
+          mkdir -p "$cache_dir"
+          curl -fsSL --retry 3 -o "${cache_dir}/tla2tools.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
+          sha256sum -c <<EOF
+          f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a  ${cache_dir}/tla2tools.jar
+          EOF
+          echo "TLA2TOOLS_JAR=${cache_dir}/tla2tools.jar" >> "$GITHUB_ENV"
+      - name: Run SANY2 and TLC formal verification suite
+        shell: bash
+        run: go run -mod=readonly ./tools/devtool formal-tla --output artifacts/formal-tla
+      - name: Retain formal TLA+ verification report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: argocd-formal-tla-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/formal-tla/report.json
+          if-no-files-found: error
+          retention-days: 30
+
   candidate:
     name: ${{ github.event_name == 'pull_request' && 'Verify complete native distribution' || 'Native distribution evidence' }}
     if: always()
@@ -220,6 +273,7 @@ jobs:
       - prepare
       - linux-full
       - native
+      - formal-tla
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -230,8 +284,8 @@ jobs:
       - name: Require all upstream native jobs to succeed
         shell: bash
         run: |
-          if [[ "${{ needs.prepare.result }}" != "success" || "${{ needs.linux-full.result }}" != "success" || "${{ needs.native.result }}" != "success" ]]; then
-            echo "Upstream acceptance failed: prepare=${{ needs.prepare.result }} linux-full=${{ needs.linux-full.result }} native=${{ needs.native.result }}" >&2
+          if [[ "${{ needs.prepare.result }}" != "success" || "${{ needs.linux-full.result }}" != "success" || "${{ needs.native.result }}" != "success" || "${{ needs.formal-tla.result }}" != "success" ]]; then
+            echo "Upstream acceptance failed: prepare=${{ needs.prepare.result }} linux-full=${{ needs.linux-full.result }} native=${{ needs.native.result }} formal-tla=${{ needs.formal-tla.result }}" >&2
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
