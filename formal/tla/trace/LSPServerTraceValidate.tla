@@ -3,25 +3,13 @@
  * INSTANCE-bound NDJSON trace validation specification verifying real Go
  * `internal/lsp.Server` execution traces directly against the authoritative
  * `LSPServer` behavioral specification.
- *
- * Enforces exact step-by-step parity on EVERY transition:
- *   - Every trace event executes the actual `LSPServer` action (`LS!*`) via
- *     INSTANCE; illegal transitions deadlock immediately under TLC.
- *   - Every post-state field observed from real Go `*lsp.Server` (`epoch`,
- *     `docsSerial`, `maxRev`, `rootOwned`, `active`, `pending`, `docAct`,
- *     `docPd`, `debounceArmed`, `readSlotsUsed`, `editSlotsUsed`, per-URI
- *     `buffers`, `docsOpen`, and `published` diagnostic lattice entries) MUST
- *     exactly match the `LSPServer` primed state (`TraceConformsInv`).
- *   - All `LSPServer` safety invariants (`SlotsInBounds`,
- *     `NoDocumentDowngradesWorkspace`, `BufferRevisionStrictlyMonotonic`,
- *     `NoGhostDiagnosticWhenUnowned`) are re-verified at every trace state.
  *)
 EXTENDS Naturals, Integers, Sequences, FiniteSets, Json, IOUtils
 
 Range(seq) == {seq[i] : i \in 1..Len(seq)}
 
-Trace  == ndJsonDeserialize(IOEnv.TRACE_PATH)
-InitEv == Trace[1]
+Trace    == ndJsonDeserialize(IOEnv.TRACE_PATH)
+InitEv   == Trace[1]
 InitURIs == Range(InitEv.uris)
 
 VARIABLES
@@ -34,7 +22,6 @@ VARIABLES
     maxRev,
     lastAssignedRev,
     epoch,
-    editGen,
     rootOwned,
     buffers,
     active,
@@ -50,14 +37,13 @@ VARIABLES
     editSlotsUsed,
     inFlightReqs,
     downgradedWS,
-    revRegressed,
-    serialBehindBuf
+    revRegressed
 
 lsVars == <<diskContent, clientOps, docsSerial, docsOpen, maxRev, lastAssignedRev,
-            epoch, editGen, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
+            epoch, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
             published, docPublished, docWorker, wsWorker,
             readSlotsUsed, editSlotsUsed, inFlightReqs,
-            downgradedWS, revRegressed, serialBehindBuf>>
+            downgradedWS, revRegressed>>
 
 vars == <<pc, mismatch, lsVars>>
 
@@ -73,7 +59,6 @@ LS == INSTANCE LSPServer WITH
     maxRev          <- maxRev,
     lastAssignedRev <- lastAssignedRev,
     epoch           <- epoch,
-    editGen         <- editGen,
     rootOwned       <- rootOwned,
     buffers         <- buffers,
     active          <- active,
@@ -89,8 +74,7 @@ LS == INSTANCE LSPServer WITH
     editSlotsUsed   <- editSlotsUsed,
     inFlightReqs    <- inFlightReqs,
     downgradedWS    <- downgradedWS,
-    revRegressed    <- revRegressed,
-    serialBehindBuf <- serialBehindBuf
+    revRegressed    <- revRegressed
 
 PostMatch(ev) ==
     /\ ev.epoch = epoch'
@@ -133,6 +117,10 @@ Step ==
               /\ LS!ClientOpenOrChange(ev.uri, ev.content)
               /\ mismatch' = (mismatch \/ ~PostMatch(ev))
               /\ pc' = pc + 1
+          ELSE IF op = "clientRefuseDocsErrLimit" THEN
+              /\ LS!ClientRefuseDocsErrLimit(ev.uri)
+              /\ mismatch' = (mismatch \/ ~PostMatch(ev))
+              /\ pc' = pc + 1
           ELSE IF op = "clientClose" THEN
               /\ LS!ClientClose(ev.uri)
               /\ mismatch' = (mismatch \/ ~PostMatch(ev))
@@ -143,6 +131,10 @@ Step ==
               /\ pc' = pc + 1
           ELSE IF op = "debounceFire" THEN
               /\ LS!DebounceFireStartAnalysis
+              /\ mismatch' = (mismatch \/ ~PostMatch(ev))
+              /\ pc' = pc + 1
+          ELSE IF op = "wsWorkerBeginRead" THEN
+              /\ LS!WSWorkerBeginRead(ev.uri)
               /\ mismatch' = (mismatch \/ ~PostMatch(ev))
               /\ pc' = pc + 1
           ELSE IF op = "docWorkerDeliver" THEN
@@ -159,6 +151,10 @@ Step ==
               /\ pc' = pc + 1
           ELSE IF op = "cancelReq" THEN
               /\ LS!CancelReq(ev.req)
+              /\ mismatch' = (mismatch \/ ~PostMatch(ev))
+              /\ pc' = pc + 1
+          ELSE IF op = "workerReleaseSlot" THEN
+              /\ LS!WorkerReleaseSlot(ev.req)
               /\ mismatch' = (mismatch \/ ~PostMatch(ev))
               /\ pc' = pc + 1
           ELSE IF op = "finishReq" THEN

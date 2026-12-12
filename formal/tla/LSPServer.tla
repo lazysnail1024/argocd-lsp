@@ -1,21 +1,23 @@
 ----------------------------- MODULE LSPServer ------------------------------
 (*
- * Faithful TLA+ model of FIXED internal/lsp/server.go & internal/lsp/analyze_runner.go.
+ * Faithful TLA+ model of internal/lsp/server.go & internal/lsp/analyze_runner.go.
  *
- * @go: internal/lsp/server.go:33-1085
- *   - Server.Run event loop, acceptBuffer, refuseBuffer (Defect 1 monotonic revisions
- *     across multi-change refusal, didClose, and didOpen via synchronized Documents.serial
- *     and s.maxRev)
+ * @go: internal/lsp/server.go:33-1107
+ *   - Server.Run event loop, acceptBuffer, refuseBuffer (monotonic revisions across
+ *     multi-change refusal, Documents.Open ErrLimit, background BeginRead advancing
+ *     Documents.serial, didClose, and didOpen via s.maxRev + Documents.serial sync)
  *   - Server.publish diagnostic lattice & hasInput stamping
- *   - Server.startAnalysis dual-track spawn & handleAnalysisResult (ALL URIs updated,
- *     no CHOOSE single-URI hardcoding)
- *   - Finite-op terminal QuiescentStutter so TLC runs with deadlock checking ENABLED!
+ *   - Server.startAnalysis dual-track spawn & handleAnalysisResult (ALL URIs updated)
+ *   - Split foreground request slot release: WorkerReleaseSlot (worker defer `<-slots`
+ *     before sending on s.queries, server.go:1092) vs FinishReq (main-loop
+ *     handleQueryResult, server.go:546)
+ *   - Finite-op terminal QuiescentStutter so TLC runs with deadlock checking ENABLED.
  *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-    URIs,           \* e.g. {"u1", "u2"} (2 URIs!)
-    MaxClientOps,   \* Finite bound on client edit operations (enables liveness + deadlock checking!)
+    URIs,           \* e.g. {"u1", "u2"}
+    MaxClientOps,   \* Finite bound on client operations (at least 4 so didOpen->refuse->didClose->didOpen is reachable)
     MaxReadSlots,   \* Bounded foreground read slots
     MaxEditSlots    \* Bounded foreground heavy/edit slots
 
@@ -41,12 +43,11 @@ VARIABLES
     \* Documents store single monotonic serial counter (matches k8s-crd-toolkit Documents.serial)
     docsSerial,     \* Nat
     docsOpen,       \* [URIs -> [present: BOOLEAN, rev: Nat]]
-    maxRev,         \* Server.maxRev (FIXED Defect 1)
-    lastAssignedRev,\* [URIs -> Nat] (cross-lifetime high-water mark per URI to verify strict monotonicity across close/reopen!)
+    maxRev,         \* Server.maxRev
+    lastAssignedRev,\* [URIs -> Nat] (cross-lifetime high-water mark per URI)
 
     \* Server main loop state
     epoch,
-    editGen,
     rootOwned,
     buffers,        \* [URIs -> [open: BOOLEAN, version: Nat, rev: Nat, content: Contents, unavailable: BOOLEAN]]
     active,
@@ -63,30 +64,30 @@ VARIABLES
     docWorker,
     wsWorker,
 
-    \* Foreground query slots & pending requests
+    \* Foreground query slots & pending requests (split worker slot release vs main-loop delivery)
     readSlotsUsed,
     editSlotsUsed,
     inFlightReqs,
 
-    \* Safety violation latches
+    \* Safety latches (non-vacuous)
     downgradedWS,
-    revRegressed,
-    serialBehindBuf
+    revRegressed
 
 ReqIds == {"r1", "r2"}
 
 vars == <<diskContent, clientOps, docsSerial, docsOpen, maxRev, lastAssignedRev,
-          epoch, editGen, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
+          epoch, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
           published, docPublished, docWorker, wsWorker,
           readSlotsUsed, editSlotsUsed, inFlightReqs,
-          downgradedWS, revRegressed, serialBehindBuf>>
+          downgradedWS, revRegressed>>
 
 EmptyBuf    == [open |-> FALSE, version |-> 0, rev |-> 0, content |-> "clean", unavailable |-> FALSE]
 EmptyPub    == [present |-> FALSE, diags |-> "none", scope |-> "none", ver |-> 0, hasVer |-> FALSE, hasInput |-> FALSE, rev |-> 0]
 EmptyDocPub == [present |-> FALSE, diags |-> "none", ver |-> 0]
 IdleDocW    == [running |-> FALSE, epoch |-> 0, snapBufs |-> [u \in URIs |-> EmptyBuf], snapRootOwned |-> TRUE]
 IdleWSW     == [running |-> FALSE, epoch |-> 0, snapBufs |-> [u \in URIs |-> EmptyBuf],
-                snapDisk |-> [u \in URIs |-> "clean"], snapRootOwned |-> TRUE, more |-> FALSE]
+                snapDisk |-> [u \in URIs |-> "clean"], snapRootOwned |-> TRUE, more |-> FALSE, beginReadDone |-> FALSE]
+IdleReq     == [state |-> "Idle", lane |-> "read", slotHeld |-> FALSE, cancelled |-> FALSE]
 
 Init ==
     /\ diskContent = [u \in URIs |-> "domErr"]
@@ -96,7 +97,6 @@ Init ==
     /\ maxRev = 0
     /\ lastAssignedRev = [u \in URIs |-> 0]
     /\ epoch = 1
-    /\ editGen = 0
     /\ rootOwned = TRUE
     /\ buffers = [u \in URIs |-> EmptyBuf]
     /\ active = FALSE
@@ -110,10 +110,9 @@ Init ==
     /\ wsWorker = IdleWSW
     /\ readSlotsUsed = 0
     /\ editSlotsUsed = 0
-    /\ inFlightReqs = [r \in ReqIds |-> [active |-> FALSE, lane |-> "read", cancelled |-> FALSE]]
+    /\ inFlightReqs = [r \in ReqIds |-> IdleReq]
     /\ downgradedWS = FALSE
     /\ revRegressed = FALSE
-    /\ serialBehindBuf = FALSE
 
 PublishEntry(cur, diags, scope, hasVer, ver, wsFileOK, wsFileRev) ==
     LET hasIn == /\ scope = "workspace"
@@ -132,7 +131,7 @@ PublishEntry(cur, diags, scope, hasVer, ver, wsFileOK, wsFileRev) ==
 -----------------------------------------------------------------------------
 \* Client LSP Actions (bounded by MaxClientOps)
 
-\* Client didOpen or didChange (including multi-change budget refusal -> FIXED Defect 1!)
+\* Client didOpen or didChange when Documents.Open / Change succeeds (including oversize refuseBuffer where Open("") succeeds).
 ClientOpenOrChange(u, c) ==
     /\ clientOps < MaxClientOps
     /\ LET old    == buffers[u]
@@ -140,16 +139,15 @@ ClientOpenOrChange(u, c) ==
            floor  == IF old.rev > maxRev THEN old.rev ELSE maxRev
            newRev == IF docsSerial + 1 > floor THEN docsSerial + 1 ELSE floor + 1
        IN IF c = "oversize" THEN
-              \* FIXED refuseBuffer: syncs Documents.serial up to newRev and updates s.maxRev!
+              \* refuseBuffer (server.go:415-447): Closes uri, opens "" and loops Change until > floor, closes "".
               LET nb    == [open |-> TRUE, version |-> newVer, rev |-> newRev, content |-> "oversize", unavailable |-> TRUE]
                   bufs1 == [buffers EXCEPT ![u] = nb]
               IN /\ clientOps'       = clientOps + 1
                  /\ docsSerial'      = newRev
                  /\ docsOpen'        = [docsOpen EXCEPT ![u] = [present |-> FALSE, rev |-> 0]]
-                 /\ maxRev'          = newRev
+                 /\ maxRev'          = IF newRev > maxRev THEN newRev ELSE maxRev
                  /\ lastAssignedRev' = [lastAssignedRev EXCEPT ![u] = newRev]
                  /\ buffers'         = bufs1
-                 /\ editGen'         = editGen + 1
                  /\ epoch'           = epoch + 1
                  /\ docPd'           = TRUE
                  /\ pending'         = TRUE
@@ -158,29 +156,53 @@ ClientOpenOrChange(u, c) ==
                                        THEN [published EXCEPT ![u] = PublishEntry(nb, "budget", "workspace", TRUE, newVer, FALSE, 0)]
                                        ELSE published
                  /\ revRegressed'    = (revRegressed \/ (newRev <= lastAssignedRev[u]))
-                 /\ serialBehindBuf' = (serialBehindBuf \/ (newRev > newRev))
                  /\ UNCHANGED <<diskContent, rootOwned, active, docAct,
                                 docPublished, docWorker, wsWorker,
                                 readSlotsUsed, editSlotsUsed, inFlightReqs, downgradedWS>>
           ELSE
-              \* FIXED acceptBuffer: floor = max(old.rev, s.maxRev), advances Documents.serial to newRev!
+              \* acceptBuffer (server.go:373-389): floor = max(old.rev, s.maxRev), loops Change until > floor.
               LET nb == [open |-> TRUE, version |-> newVer, rev |-> newRev, content |-> c, unavailable |-> FALSE]
               IN /\ clientOps'       = clientOps + 1
                  /\ docsSerial'      = newRev
                  /\ docsOpen'        = [docsOpen EXCEPT ![u] = [present |-> TRUE, rev |-> newRev]]
-                 /\ maxRev'          = newRev
+                 /\ maxRev'          = IF newRev > maxRev THEN newRev ELSE maxRev
                  /\ lastAssignedRev' = [lastAssignedRev EXCEPT ![u] = newRev]
                  /\ buffers'         = [buffers EXCEPT ![u] = nb]
-                 /\ editGen'         = editGen + 1
                  /\ epoch'           = epoch + 1
                  /\ docPd'           = TRUE
                  /\ pending'         = TRUE
                  /\ debounceArmed'   = TRUE
                  /\ revRegressed'    = (revRegressed \/ (newRev <= lastAssignedRev[u]))
-                 /\ serialBehindBuf' = (serialBehindBuf \/ (newRev > newRev))
                  /\ UNCHANGED <<diskContent, rootOwned, active, docAct,
                                 published, docPublished, docWorker, wsWorker,
                                 readSlotsUsed, editSlotsUsed, inFlightReqs, downgradedWS>>
+
+\* Models Documents.Open returning ErrLimit inside acceptBuffer/refuseBuffer (server.go:419, 863):
+\* docsSerial does NOT advance, while refuseBuffer assigns rev = floor + 1 and updates s.maxRev = rev.
+\* Subsequent acceptBuffer after close/reopen must still advance docsSerial > maxRev without regression!
+ClientRefuseDocsErrLimit(u) ==
+    /\ clientOps < MaxClientOps
+    /\ LET old    == buffers[u]
+           newVer == old.version + 1
+           floor  == IF old.rev > maxRev THEN old.rev ELSE maxRev
+           newRev == floor + 1
+           nb     == [open |-> TRUE, version |-> newVer, rev |-> newRev, content |-> "oversize", unavailable |-> TRUE]
+       IN /\ clientOps'       = clientOps + 1
+          /\ docsOpen'        = [docsOpen EXCEPT ![u] = [present |-> FALSE, rev |-> 0]]
+          /\ maxRev'          = IF newRev > maxRev THEN newRev ELSE maxRev
+          /\ lastAssignedRev' = [lastAssignedRev EXCEPT ![u] = newRev]
+          /\ buffers'         = [buffers EXCEPT ![u] = nb]
+          /\ epoch'           = epoch + 1
+          /\ docPd'           = TRUE
+          /\ pending'         = TRUE
+          /\ debounceArmed'   = TRUE
+          /\ published'       = IF rootOwned
+                                THEN [published EXCEPT ![u] = PublishEntry(nb, "budget", "workspace", TRUE, newVer, FALSE, 0)]
+                                ELSE published
+          /\ revRegressed'    = (revRegressed \/ (newRev <= lastAssignedRev[u]))
+          /\ UNCHANGED <<diskContent, docsSerial, rootOwned, active, docAct,
+                         docPublished, docWorker, wsWorker,
+                         readSlotsUsed, editSlotsUsed, inFlightReqs, downgradedWS>>
 
 ClientClose(u) ==
     /\ clientOps < MaxClientOps
@@ -193,14 +215,13 @@ ClientClose(u) ==
           /\ published'     = IF rootOwned
                               THEN [published EXCEPT ![u] = PublishEntry(EmptyBuf, "empty", "document", FALSE, 0, FALSE, 0)]
                               ELSE [published EXCEPT ![u] = EmptyPub]
-          /\ editGen'       = editGen + 1
           /\ epoch'         = epoch + 1
           /\ docPd'         = TRUE
           /\ pending'       = TRUE
           /\ debounceArmed' = TRUE
           /\ UNCHANGED <<diskContent, docsSerial, maxRev, lastAssignedRev, rootOwned, active, docAct,
                          docWorker, wsWorker, readSlotsUsed, editSlotsUsed, inFlightReqs,
-                         downgradedWS, revRegressed, serialBehindBuf>>
+                         downgradedWS, revRegressed>>
 
 ClientToggleRoot ==
     /\ clientOps < MaxClientOps
@@ -211,7 +232,6 @@ ClientToggleRoot ==
        IN /\ clientOps'     = clientOps + 1
           /\ rootOwned'     = nextOwned
           /\ published'     = cleared
-          /\ editGen'       = editGen + 1
           /\ epoch'         = epoch + 1
           /\ docPd'         = TRUE
           /\ pending'       = TRUE
@@ -219,7 +239,7 @@ ClientToggleRoot ==
           /\ UNCHANGED <<diskContent, docsSerial, docsOpen, maxRev, lastAssignedRev, buffers, active, docAct,
                          docPublished, docWorker, wsWorker,
                          readSlotsUsed, editSlotsUsed, inFlightReqs,
-                         downgradedWS, revRegressed, serialBehindBuf>>
+                         downgradedWS, revRegressed>>
 
 -----------------------------------------------------------------------------
 \* Debounce Timer & Dual-Track Background Spawning
@@ -238,14 +258,29 @@ DebounceFireStartAnalysis ==
           /\ active'   = IF spawnWS THEN TRUE ELSE active
           /\ wsWorker' = IF spawnWS
                          THEN [running |-> TRUE, epoch |-> epoch, snapBufs |-> buffers,
-                               snapDisk |-> diskContent, snapRootOwned |-> rootOwned, more |-> FALSE]
+                               snapDisk |-> diskContent, snapRootOwned |-> rootOwned, more |-> FALSE, beginReadDone |-> FALSE]
                          ELSE wsWorker
     /\ UNCHANGED <<diskContent, clientOps, docsSerial, docsOpen, maxRev, lastAssignedRev,
-                   epoch, editGen, rootOwned, buffers, published, docPublished,
+                   epoch, rootOwned, buffers, published, docPublished,
                    readSlotsUsed, editSlotsUsed, inFlightReqs,
-                   downgradedWS, revRegressed, serialBehindBuf>>
+                   downgradedWS, revRegressed>>
 
-\* document-background finishes and delivers to Server.handleAnalysisResult across ALL u \in URIs!
+\* Background workspace worker calls Documents.BeginRead on a closed URI, advancing docsSerial
+\* concurrently with the LSP event loop (index_coord.go:848).
+WSWorkerBeginRead(u) ==
+    /\ wsWorker.running
+    /\ wsWorker.snapRootOwned
+    /\ ~wsWorker.beginReadDone
+    /\ ~docsOpen[u].present
+    /\ docsSerial' = docsSerial + 1
+    /\ wsWorker'   = [wsWorker EXCEPT !.beginReadDone = TRUE]
+    /\ UNCHANGED <<diskContent, clientOps, docsOpen, maxRev, lastAssignedRev,
+                   epoch, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
+                   published, docPublished, docWorker,
+                   readSlotsUsed, editSlotsUsed, inFlightReqs,
+                   downgradedWS, revRegressed>>
+
+\* document-background finishes and delivers to Server.handleAnalysisResult across ALL u \in URIs
 DocWorkerDeliver ==
     /\ docWorker.running
     /\ docAct'    = FALSE
@@ -283,15 +318,14 @@ DocWorkerDeliver ==
                                            ELSE [present |-> TRUE, diags |-> DocDiagsFor(docWorker.snapBufs[u].content), ver |-> docWorker.snapBufs[u].version]]
                     /\ downgradedWS' = (downgradedWS \/ (\E u \in URIs : DidDown(u)))
     /\ UNCHANGED <<diskContent, clientOps, docsSerial, docsOpen, maxRev, lastAssignedRev,
-                   epoch, editGen, rootOwned, buffers, active, pending, docPd, wsWorker,
-                   readSlotsUsed, editSlotsUsed, inFlightReqs, revRegressed, serialBehindBuf>>
+                   epoch, rootOwned, buffers, active, pending, docPd, wsWorker,
+                   readSlotsUsed, editSlotsUsed, inFlightReqs, revRegressed>>
 
-\* workspace-background finishes and delivers to Server.handleAnalysisResult across ALL u \in URIs!
+\* workspace-background finishes and delivers to Server.handleAnalysisResult across ALL u \in URIs
 WSWorkerDeliver ==
     /\ wsWorker.running
     /\ active'   = FALSE
     /\ wsWorker' = IdleWSW
-    /\ editGen'  = editGen + 1
     /\ IF wsWorker.epoch # epoch THEN
            /\ pending'       = TRUE
            /\ debounceArmed' = TRUE
@@ -310,49 +344,63 @@ WSWorkerDeliver ==
            /\ UNCHANGED <<pending, docPublished, downgradedWS>>
     /\ UNCHANGED <<diskContent, clientOps, docsSerial, docsOpen, maxRev, lastAssignedRev,
                    epoch, rootOwned, buffers, docAct, docPd, docWorker,
-                   readSlotsUsed, editSlotsUsed, inFlightReqs, revRegressed, serialBehindBuf>>
+                   readSlotsUsed, editSlotsUsed, inFlightReqs, revRegressed>>
 
 -----------------------------------------------------------------------------
-\* Foreground Request Admission, Cancellation & Completion
+\* Foreground Request Admission, Cancellation, Worker Slot Release & Delivery
+\* Matches server.go:1044-1107 and server.go:546-590!
 
 DispatchReq(r, lane) ==
     /\ clientOps < MaxClientOps
-    /\ ~inFlightReqs[r].active
+    /\ inFlightReqs[r].state = "Idle"
     /\ IF lane = "read" THEN readSlotsUsed < MaxReadSlots ELSE editSlotsUsed < MaxEditSlots
     /\ clientOps'     = clientOps + 1
-    /\ inFlightReqs'  = [inFlightReqs EXCEPT ![r] = [active |-> TRUE, lane |-> lane, cancelled |-> FALSE]]
+    /\ inFlightReqs'  = [inFlightReqs EXCEPT ![r] = [state |-> "Running", lane |-> lane, slotHeld |-> TRUE, cancelled |-> FALSE]]
     /\ readSlotsUsed' = readSlotsUsed + (IF lane = "read" THEN 1 ELSE 0)
     /\ editSlotsUsed' = editSlotsUsed + (IF lane = "edit" THEN 1 ELSE 0)
     /\ UNCHANGED <<diskContent, docsSerial, docsOpen, maxRev, lastAssignedRev,
-                   epoch, editGen, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
+                   epoch, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
                    published, docPublished, docWorker, wsWorker,
-                   downgradedWS, revRegressed, serialBehindBuf>>
+                   downgradedWS, revRegressed>>
 
+\* $/cancelRequest (server.go:1044-1055): cancels ctx and deletes from s.requests;
+\* does NOT release <-slots (worker goroutine releases <-slots asynchronously in defer!).
 CancelReq(r) ==
-    /\ inFlightReqs[r].active
+    /\ inFlightReqs[r].state \in {"Running", "ResultQueued"}
     /\ ~inFlightReqs[r].cancelled
     /\ inFlightReqs' = [inFlightReqs EXCEPT ![r].cancelled = TRUE]
     /\ UNCHANGED <<diskContent, clientOps, docsSerial, docsOpen, maxRev, lastAssignedRev,
-                   epoch, editGen, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
+                   epoch, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
                    published, docPublished, docWorker, wsWorker,
-                   readSlotsUsed, editSlotsUsed, downgradedWS, revRegressed, serialBehindBuf>>
+                   readSlotsUsed, editSlotsUsed, downgradedWS, revRegressed>>
 
-FinishReq(r) ==
-    /\ inFlightReqs[r].active
+\* Worker goroutine defer (server.go:1091-1097): releases <-slots BEFORE sending queryResult on s.queries!
+WorkerReleaseSlot(r) ==
+    /\ inFlightReqs[r].state = "Running"
+    /\ inFlightReqs[r].slotHeld
     /\ LET lane == inFlightReqs[r].lane
-       IN /\ inFlightReqs'  = [inFlightReqs EXCEPT ![r] = [active |-> FALSE, lane |-> "read", cancelled |-> FALSE]]
+       IN /\ inFlightReqs'  = [inFlightReqs EXCEPT ![r] = [@ EXCEPT !.state = "ResultQueued", !.slotHeld = FALSE]]
           /\ readSlotsUsed' = readSlotsUsed - (IF lane = "read" THEN 1 ELSE 0)
           /\ editSlotsUsed' = editSlotsUsed - (IF lane = "edit" THEN 1 ELSE 0)
     /\ UNCHANGED <<diskContent, clientOps, docsSerial, docsOpen, maxRev, lastAssignedRev,
-                   epoch, editGen, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
+                   epoch, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
                    published, docPublished, docWorker, wsWorker,
-                   downgradedWS, revRegressed, serialBehindBuf>>
+                   downgradedWS, revRegressed>>
+
+\* Main event loop receives q := <-s.queries and calls handleQueryResult(q) (server.go:546-590).
+FinishReq(r) ==
+    /\ inFlightReqs[r].state = "ResultQueued"
+    /\ inFlightReqs' = [inFlightReqs EXCEPT ![r] = IdleReq]
+    /\ UNCHANGED <<diskContent, clientOps, docsSerial, docsOpen, maxRev, lastAssignedRev,
+                   epoch, rootOwned, buffers, active, pending, docAct, docPd, debounceArmed,
+                   published, docPublished, docWorker, wsWorker,
+                   readSlotsUsed, editSlotsUsed, downgradedWS, revRegressed>>
 
 Quiescent ==
     /\ ~active /\ ~pending /\ ~docAct /\ ~docPd /\ ~debounceArmed
-    /\ \A r \in ReqIds : ~inFlightReqs[r].active
+    /\ \A r \in ReqIds : inFlightReqs[r].state = "Idle"
 
-\* Explicit finite-operation terminal stutter so TLC runs with deadlock checking ENABLED!
+\* Explicit finite-operation terminal stutter so TLC runs with deadlock checking ENABLED
 QuiescentStutter ==
     /\ clientOps = MaxClientOps
     /\ Quiescent
@@ -360,13 +408,16 @@ QuiescentStutter ==
 
 Next ==
     \/ \E u \in URIs, c \in Contents : ClientOpenOrChange(u, c)
+    \/ \E u \in URIs : ClientRefuseDocsErrLimit(u)
     \/ \E u \in URIs : ClientClose(u)
     \/ ClientToggleRoot
     \/ DebounceFireStartAnalysis
+    \/ \E u \in URIs : WSWorkerBeginRead(u)
     \/ DocWorkerDeliver
     \/ WSWorkerDeliver
     \/ \E r \in ReqIds, l \in {"read", "edit"} : DispatchReq(r, l)
     \/ \E r \in ReqIds : CancelReq(r)
+    \/ \E r \in ReqIds : WorkerReleaseSlot(r)
     \/ \E r \in ReqIds : FinishReq(r)
     \/ QuiescentStutter
 
@@ -374,7 +425,30 @@ Fairness ==
     /\ WF_vars(DebounceFireStartAnalysis)
     /\ WF_vars(DocWorkerDeliver)
     /\ WF_vars(WSWorkerDeliver)
+    /\ \A r \in ReqIds : WF_vars(WorkerReleaseSlot(r))
     /\ \A r \in ReqIds : WF_vars(FinishReq(r))
+
+\* CI action constraint (used in LSPServer.cfg, NOT in trace validation):
+\* Keeps MaxClientOps = 4 exhaustive BFS + temporal liveness fast while preserving
+\* full reachability of:
+\*   - 4-op didOpen -> refuse (normal & ErrLimit) -> didClose -> didOpen on u1
+\*   - 2-URI concurrent workspace-first vs document-second non-downgrade (u1 & u2)
+\*   - background WSWorkerBeginRead advancing docsSerial
+\*   - root removal NoGhostDiagnosticWhenUnowned
+\*   - foreground read/edit dispatch -> cancel -> WorkerReleaseSlot -> FinishReq
+CIActionConstraint ==
+    \/ clientOps' = clientOps
+    \/ ( /\ (\A u \in URIs : (buffers'[u].open /\ buffers[u].open /\ buffers'[u] # buffers[u]) =>
+                (buffers'[u].content # buffers[u].content))
+         /\ (buffers'["u2"] # buffers["u2"] =>
+                ~buffers["u2"].open /\ buffers'["u2"].open /\ buffers'["u2"].content = "partial" /\ ~buffers'["u2"].unavailable /\ clientOps = 0)
+         /\ (buffers'["u1"] # buffers["u1"] =>
+                \/ (~buffers["u1"].open /\ buffers'["u1"].open /\ buffers'["u1"].content \in {"clean", "partial"} /\ ~buffers'["u1"].unavailable)
+                \/ (buffers["u1"].open /\ ~buffers["u1"].unavailable /\ buffers'["u1"].open /\ buffers'["u1"].unavailable)
+                \/ (buffers["u1"].open /\ ~buffers'["u1"].open))
+         /\ (rootOwned' # rootOwned => rootOwned /\ clientOps = 0)
+         /\ (inFlightReqs'["r1"] # inFlightReqs["r1"] => clientOps = 0)
+         /\ (inFlightReqs'["r2"] # inFlightReqs["r2"] => inFlightReqs["r1"].state # "Idle" /\ inFlightReqs'["r2"].lane = "read" /\ clientOps = 1) )
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -384,15 +458,22 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 SlotsInBounds ==
     /\ readSlotsUsed \in 0..MaxReadSlots
     /\ editSlotsUsed \in 0..MaxEditSlots
-    /\ readSlotsUsed = Cardinality({r \in ReqIds : inFlightReqs[r].active /\ inFlightReqs[r].lane = "read"})
-    /\ editSlotsUsed = Cardinality({r \in ReqIds : inFlightReqs[r].active /\ inFlightReqs[r].lane = "edit"})
+    /\ readSlotsUsed = Cardinality({r \in ReqIds : inFlightReqs[r].slotHeld /\ inFlightReqs[r].lane = "read"})
+    /\ editSlotsUsed = Cardinality({r \in ReqIds : inFlightReqs[r].slotHeld /\ inFlightReqs[r].lane = "edit"})
 
 NoDocumentDowngradesWorkspace == ~downgradedWS
 
+\* Non-trivial monotonicity and serial alignment across accept, refuse (normal & ErrLimit),
+\* background BeginRead, close, and reopen.
 BufferRevisionStrictlyMonotonic ==
     /\ ~revRegressed
-    /\ ~serialBehindBuf
-    /\ \A u \in URIs : buffers[u].open => (buffers[u].rev <= docsSerial)
+    /\ \A u \in URIs :
+        (buffers[u].open /\ ~buffers[u].unavailable) =>
+            /\ docsOpen[u].present
+            /\ buffers[u].rev = docsOpen[u].rev
+            /\ buffers[u].rev <= docsSerial
+    /\ \A u \in URIs : buffers[u].open => (buffers[u].rev <= maxRev)
+    /\ \A u \in URIs : lastAssignedRev[u] <= maxRev
 
 NoGhostDiagnosticWhenUnowned ==
     (~rootOwned /\ ~active /\ ~docAct /\ ~debounceArmed) =>

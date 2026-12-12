@@ -59,6 +59,7 @@ type (
 	}
 	Store struct {
 		Directory string
+		dirName   string
 		mu        sync.Mutex
 		ns        *namespace
 		root      *os.Root
@@ -82,7 +83,6 @@ type (
 		markerRemoving bool
 		files          []fileState
 		temps          []fileState
-		empty          bool
 	}
 )
 
@@ -233,12 +233,40 @@ func (n *namespace) close() error {
 }
 func Create() (s *Store, err error) {
 	var n *namespace
+	var stageName string
+	var stageInfo fs.FileInfo
+	var published bool
+	var keepStage bool
 	defer func() {
-		if err != nil && s != nil {
-			_ = s.Close()
-			s = nil
+		if err == nil {
+			return
 		}
-		if err != nil && s == nil && n != nil {
+		if s != nil {
+			if !published && !keepStage && stageName != "" && s.root != nil && s.marker.info != nil {
+				if _, vErr := verifyFile(s.root, s.marker.record, s.marker.info); vErr == nil {
+					_ = s.root.Remove(MarkerName)
+				}
+			}
+			if s.root != nil {
+				_ = s.root.Close()
+			}
+			if !published && !keepStage && stageName != "" && stageInfo != nil && s.ns != nil {
+				if s.ns.check() == nil && sameDir(s.ns.base, stageName, stageInfo) == nil {
+					_ = s.ns.base.Remove(stageName)
+				}
+			}
+			if s.ns != nil {
+				_ = s.ns.close()
+			}
+			s = nil
+			return
+		}
+		if n != nil {
+			if !published && !keepStage && stageName != "" && stageInfo != nil {
+				if n.check() == nil && sameDir(n.base, stageName, stageInfo) == nil {
+					_ = n.base.Remove(stageName)
+				}
+			}
 			_ = n.close()
 		}
 	}()
@@ -250,26 +278,79 @@ func Create() (s *Store, err error) {
 	if err != nil {
 		return nil, err
 	}
+	stageName = ".creating-" + nonce
 	name := "chart-" + nonce
-	if err := n.base.Mkdir(name, 0700); err != nil {
+	if err = n.base.Mkdir(stageName, 0700); err != nil {
 		return nil, err
 	}
-	root, info, err := childRoot(n.base, name, false)
+	var root *os.Root
+	root, stageInfo, err = childRoot(n.base, stageName, false)
 	if err != nil {
 		return nil, err
 	}
-	s = &Store{Directory: filepath.Join(n.directory, name), ns: n, root: root, info: info, files: map[string]fileState{}}
+	s = &Store{
+		Directory: filepath.Join(n.directory, name),
+		dirName:   stageName,
+		ns:        n,
+		root:      root,
+		info:      stageInfo,
+		files:     map[string]fileState{},
+	}
+	if err = emitTraceStep("writerCreateStage", true); err != nil {
+		if errors.Is(err, errTraceCrash) {
+			keepStage = true
+		}
+		return nil, err
+	}
 	_, id, err := dirInfo(root)
 	if err != nil {
 		return nil, err
 	}
-	s.metadata = manifest{SchemaVersion: 1, Product: product, Nonce: nonce, Directory: s.Directory, DirectoryIdentity: id, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Sealed: false, Files: []File{}}
+	s.metadata = manifest{
+		SchemaVersion:     1,
+		Product:           product,
+		Nonce:             nonce,
+		Directory:         s.Directory,
+		DirectoryIdentity: id,
+		CreatedAt:         time.Now().UTC().Format(time.RFC3339Nano),
+		Sealed:            false,
+		Files:             []File{},
+	}
 	encoded, err := json.Marshal(s.metadata)
 	if err != nil {
 		return nil, err
 	}
-	s.marker, err = s.writeFile(MarkerName, append(encoded, '\n'), nil)
+	s.marker, err = s.writeFile(MarkerName, append(encoded, '\n'), nil, "", "")
 	if err != nil {
+		return nil, err
+	}
+	if err = emitTraceStep("writerWriteStageMarker", true); err != nil {
+		if errors.Is(err, errTraceCrash) {
+			keepStage = true
+		}
+		return nil, err
+	}
+	if err = s.check(); err != nil {
+		return nil, err
+	}
+	if _, err = verifyFile(s.root, s.marker.record, s.marker.info); err != nil {
+		return nil, err
+	}
+	if _, statErr := n.base.Lstat(name); !errors.Is(statErr, fs.ErrNotExist) {
+		return nil, fmt.Errorf("cache destination already exists: %s", name)
+	}
+	if err = n.base.Rename(stageName, name); err != nil {
+		return nil, err
+	}
+	s.dirName = name
+	published = true
+	if err = s.check(); err != nil {
+		return nil, err
+	}
+	if _, err = verifyFile(s.root, s.marker.record, s.marker.info); err != nil {
+		return nil, err
+	}
+	if err = emitTraceStep("writerPublishDir", true); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -281,7 +362,7 @@ func (s *Store) check() error {
 	if err := s.ns.check(); err != nil {
 		return err
 	}
-	return sameDir(s.ns.base, filepath.Base(s.Directory), s.info)
+	return sameDir(s.ns.base, s.dirName, s.info)
 }
 func verifyFile(root *os.Root, rec File, expected fs.FileInfo) (fs.FileInfo, error) {
 	before, err := root.Lstat(rec.Name)
@@ -312,7 +393,7 @@ func verifyFile(root *os.Root, rec File, expected fs.FileInfo) (fs.FileInfo, err
 	}
 	return after, nil
 }
-func (s *Store) writeFile(name string, data []byte, prev *fileState) (fileState, error) {
+func (s *Store) writeFile(name string, data []byte, prev *fileState, createStep, renameStep string) (fileState, error) {
 	if err := s.check(); err != nil {
 		return fileState{}, err
 	}
@@ -337,8 +418,12 @@ func (s *Store) writeFile(name string, data []byte, prev *fileState) (fileState,
 		return fileState{}, err
 	}
 	info, infoErr := f.Stat()
+	keepTemp := false
 	defer func() {
 		_ = f.Close()
+		if keepTemp {
+			return
+		}
 		cur, e := s.root.Lstat(tmp)
 		if tmp != name && e == nil && regular(cur) && info != nil && os.SameFile(info, cur) {
 			_ = s.root.Remove(tmp)
@@ -360,6 +445,14 @@ func (s *Store) writeFile(name string, data []byte, prev *fileState) (fileState,
 	if err := f.Close(); err != nil {
 		return fileState{}, err
 	}
+	if prev != nil && createStep != "" {
+		if err := emitTraceStep(createStep, true); err != nil {
+			if errors.Is(err, errTraceCrash) {
+				keepTemp = true
+			}
+			return fileState{}, err
+		}
+	}
 	if err := s.check(); err != nil {
 		return fileState{}, err
 	}
@@ -375,6 +468,11 @@ func (s *Store) writeFile(name string, data []byte, prev *fileState) (fileState,
 	verified, err := verifyFile(s.root, rec, info)
 	if err != nil {
 		return fileState{}, err
+	}
+	if prev != nil && renameStep != "" {
+		if err := emitTraceStep(renameStep, true); err != nil {
+			return fileState{}, err
+		}
 	}
 	return fileState{rec, verified}, nil
 }
@@ -397,7 +495,7 @@ func (s *Store) Write(name string, data []byte) error {
 	if p, ok := s.files[name]; ok {
 		prev = &p
 	}
-	st, err := s.writeFile(name, data, prev)
+	st, err := s.writeFile(name, data, prev, "", "")
 	if err != nil {
 		return err
 	}
@@ -469,7 +567,7 @@ func (s *Store) Seal() error {
 		if err != nil {
 			return err
 		}
-		marker, err := s.writeFile(MarkerName, append(encoded, '\n'), &s.marker)
+		marker, err := s.writeFile(MarkerName, append(encoded, '\n'), &s.marker, "writerSealCreateTemp", "writerSealRenameTemp")
 		if err != nil {
 			return err
 		}
@@ -477,11 +575,12 @@ func (s *Store) Seal() error {
 	}
 	return nil
 }
-func verifyWriteTemp(root *os.Root, name string, info fs.FileInfo, expected []byte) (fileState, error) {
+func verifyWriteTemp(root *os.Root, name string, info fs.FileInfo, expectedPrefix, extraExact []byte) (fileState, error) {
 	if !regular(info) {
 		return fileState{}, fmt.Errorf("cache contains a symlink, directory or nonregular file: %s", name)
 	}
-	if info.Size() < 0 || info.Size() > int64(len(expected)) {
+	maxLen := max(len(expectedPrefix), len(extraExact))
+	if info.Size() < 0 || info.Size() > int64(maxLen) {
 		return fileState{}, fmt.Errorf("cache contains an unowned file: %s", name)
 	}
 	f, err := openRegular(root, name)
@@ -493,11 +592,13 @@ func verifyWriteTemp(root *os.Root, name string, info fs.FileInfo, expected []by
 	if err != nil || !regular(opened) || !os.SameFile(info, opened) {
 		return fileState{}, fmt.Errorf("cache temp file changed while opening: %s", name)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, int64(len(expected))+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxLen)+1))
 	if err != nil {
 		return fileState{}, err
 	}
-	if len(data) > len(expected) || !bytes.HasPrefix(expected, data) {
+	matchesPrefix := len(data) <= len(expectedPrefix) && bytes.HasPrefix(expectedPrefix, data)
+	matchesExact := len(extraExact) > 0 && bytes.Equal(data, extraExact)
+	if !matchesPrefix && !matchesExact {
 		return fileState{}, fmt.Errorf("cache contains an unowned file: %s", name)
 	}
 	rec := File{name, int64(len(data)), wt.SHA256Hex(data), uint32(opened.Mode())}
@@ -508,11 +609,17 @@ func verifyWriteTemp(root *os.Root, name string, info fs.FileInfo, expected []by
 	return fileState{rec, verified}, nil
 }
 
-func findAbortedWriteTemp(root *os.Root, base manifest) (manifest, bool) {
+// findPendingManifestWriteTemp checks an unsealed entry directory for a complete,
+// identity-matching manifest written to .write-<nonce> before a pre-rename crash
+// in Store.Abort() (Removing=true) or Store.Seal() (Sealed=true). Empty or partial
+// .write-<nonce> files on an unsealed entry fail closed to preserve ZeroUnsealedDeletion.
+func findPendingManifestWriteTemp(root *os.Root, base manifest) (manifest, bool) {
 	entries, err := namesIn(root, len(artifactNames)+1+maxWriteTemps)
 	if err != nil {
 		return manifest{}, false
 	}
+	var sealedCand manifest
+	hasSealed := false
 	for _, e := range entries {
 		name := e.Name()
 		if !isWriteTempName(name) {
@@ -543,17 +650,23 @@ func findAbortedWriteTemp(root *os.Root, base manifest) (manifest, bool) {
 		if dec.Decode(&cand) != nil || !errors.Is(dec.Decode(&extra), io.EOF) {
 			continue
 		}
-		if cand.SchemaVersion == 1 && cand.Product == product && !cand.Sealed && cand.Removing &&
-			cand.Nonce == base.Nonce && cand.Directory == base.Directory &&
-			cand.DirectoryIdentity == base.DirectoryIdentity && cand.CreatedAt == base.CreatedAt &&
-			len(cand.Files) <= len(artifactNames) {
+		if cand.SchemaVersion != 1 || cand.Product != product ||
+			cand.Nonce != base.Nonce || cand.Directory != base.Directory ||
+			cand.DirectoryIdentity != base.DirectoryIdentity || cand.CreatedAt != base.CreatedAt ||
+			len(cand.Files) > len(artifactNames) {
+			continue
+		}
+		if cand.Removing {
 			return cand, true
 		}
+		if cand.Sealed {
+			sealedCand, hasSealed = cand, true
+		}
 	}
-	return manifest{}, false
+	return sealedCand, hasSealed
 }
 
-func inspectEntries(root *os.Root, meta manifest, allowMissing bool) ([]fileState, error) {
+func inspectEntries(root *os.Root, meta manifest, allowMissing bool, extraExact []byte) ([]fileState, error) {
 	entries, err := namesIn(root, len(artifactNames)+1+maxWriteTemps)
 	if err != nil {
 		return nil, err
@@ -585,7 +698,7 @@ func inspectEntries(root *os.Root, meta manifest, allowMissing bool) ([]fileStat
 			if err != nil {
 				return nil, err
 			}
-			st, err := verifyWriteTemp(root, name, info, expectedRemoving)
+			st, err := verifyWriteTemp(root, name, info, expectedRemoving, extraExact)
 			if err != nil {
 				return nil, err
 			}
@@ -707,7 +820,7 @@ func (s *Store) Abort() error {
 		return errors.Join(s.root.Close(), s.ns.close())
 	}
 	s.closed = true
-	name := filepath.Base(s.Directory)
+	name := s.dirName
 	checkPlace := func() error {
 		if err := s.ns.check(); err != nil {
 			return err
@@ -810,17 +923,6 @@ func inspect(n *namespace, name string) (res inspected, err error) {
 		return res, err
 	}
 	info, e := res.root.Lstat(MarkerName)
-	if errors.Is(e, fs.ErrNotExist) {
-		entries, rErr := namesIn(res.root, 1)
-		if rErr == nil && len(entries) == 0 {
-			if err := sameDir(n.base, name, res.info); err != nil {
-				return res, err
-			}
-			res.empty, res.entry.Owned = true, true
-			return res, nil
-		}
-		return res, fmt.Errorf("cache ownership marker is missing or not a bounded regular file")
-	}
 	if e != nil || !regular(info) || info.Size() <= 0 || info.Size() > maxMarker {
 		return res, fmt.Errorf("cache ownership marker is missing or not a bounded regular file")
 	}
@@ -859,10 +961,11 @@ func inspect(n *namespace, name string) (res inspected, err error) {
 	if meta.SchemaVersion != 1 || meta.Product != product || meta.Nonce != nonce || meta.Directory != res.entry.Directory || meta.DirectoryIdentity != id || tsErr != nil || len(meta.Files) > len(artifactNames) {
 		return res, fmt.Errorf("cache marker is unsealed, copied or does not match this program/directory")
 	}
+	onDiskSealed := meta.Sealed
 	onDiskRemoving := meta.Removing
 	if !meta.Sealed && !meta.Removing {
-		if aborted, ok := findAbortedWriteTemp(res.root, meta); ok {
-			meta = aborted
+		if pending, ok := findPendingManifestWriteTemp(res.root, meta); ok {
+			meta = pending
 		} else {
 			return res, fmt.Errorf("cache marker is unsealed, copied or does not match this program/directory")
 		}
@@ -878,14 +981,24 @@ func inspect(n *namespace, name string) (res inspected, err error) {
 		}
 		verified, err := verifyFile(res.root, r, nil)
 		if err != nil {
-			if meta.Removing && errors.Is(err, fs.ErrNotExist) {
+			if onDiskRemoving && errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
 			return res, err
 		}
 		res.files = append(res.files, fileState{r, verified})
 	}
-	temps, err := inspectEntries(res.root, meta, meta.Removing)
+	var extraExact []byte
+	if meta.Sealed && (!onDiskSealed || onDiskRemoving) {
+		sealedMeta := meta
+		sealedMeta.Removing = false
+		encodedSealed, err := json.Marshal(sealedMeta)
+		if err != nil {
+			return res, err
+		}
+		extraExact = append(encodedSealed, '\n')
+	}
+	temps, err := inspectEntries(res.root, meta, onDiskRemoving, extraExact)
 	if err != nil {
 		return res, err
 	}
@@ -948,28 +1061,6 @@ func Remove(directory string) error {
 			return err
 		}
 		return sameDir(n.base, name, v.info)
-	}
-	if v.empty {
-		if err := checkPlace(); err != nil {
-			return err
-		}
-		remaining, err := namesIn(v.root, 1)
-		if err != nil {
-			return err
-		}
-		if len(remaining) != 0 {
-			return fmt.Errorf("cache directory changed during removal; unlisted entries were preserved")
-		}
-		if err := v.root.Close(); err != nil {
-			return err
-		}
-		if err := checkPlace(); err != nil {
-			return err
-		}
-		if err := n.base.Remove(name); err != nil {
-			return err
-		}
-		return emitTraceStep("removerRemoveEntryDir", true)
 	}
 	if !v.markerRemoving {
 		nextMeta := v.meta

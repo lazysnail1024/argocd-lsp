@@ -1,34 +1,20 @@
 --------------------- MODULE IndexCoordTraceValidate -----------------------
 (*
  * INSTANCE-bound NDJSON trace validation specification verifying real Go
- * `internal/lsp.workspaceIndex` lock-grain execution traces directly against
- * the authoritative `IndexCoord` behavioral specification.
- *
- * Enforces exact step-by-step parity on EVERY transition:
- *   - Every trace event executes the actual `IndexCoord` action (`IC!*`) via
- *     INSTANCE; illegal transitions deadlock immediately under TLC.
- *   - Every observable counter and per-file state from real Go
- *     `*lsp.workspaceIndex` (`pending`, `readPending`, `discovered`,
- *     `scanComplete`, `finalDomain`, `eventSeq`, `docsSerial`, per-scope
- *     `scopeReads`, `scopeInvalid`, `issues`, `projectGen`, `scopeComplete`,
- *     and per-URI `present`, `rev`, `hasProj`, `err`, `incomplete`,
- *     `invalidated`, `workRead`, `waiting`, `hasFacts`) MUST match the
- *     `IndexCoord` primed state (`TraceConformsInv`).
- *   - All `IndexCoord` invariants (`CountersNonNegative`, `SummaryBytesExact`,
- *     `ScopeInvalidExact`, `IssuesExact`, `PendingExact`, `ReadPendingExact`,
- *     `NoPrematureScopeComplete`, `IdleQueueConsistent`,
- *     `ProjectGenSoundness`) are re-verified at every trace state.
+ * `internal/lsp.workspaceIndex` lock-grain execution traces (including real
+ * ws.advance() with enqueueReadyDomainLocked() and follow-up read=false passes)
+ * directly against the authoritative `IndexCoord` behavioral specification.
  *)
 EXTENDS Naturals, Integers, Sequences, FiniteSets, TLC, Json, IOUtils,
         ToolkitDocuments, ToolkitIndex, ToolkitWorkQueue
 
 Range(seq) == {seq[i] : i \in 1..Len(seq)}
 
-Trace      == ndJsonDeserialize(IOEnv.TRACE_PATH)
-InitEv     == Trace[1]
-InitURIs   == Range(InitEv.uris)
-InitScopes == Range(InitEv.scopes)
-InitKeys   == Range(InitEv.keys)
+Trace       == ndJsonDeserialize(IOEnv.TRACE_PATH)
+InitEv      == Trace[1]
+InitURIs    == Range(InitEv.uris)
+InitScopes  == Range(InitEv.scopes)
+InitKeys    == Range(InitEv.keys)
 InitWorkers == Range(InitEv.workers)
 
 VARIABLES
@@ -47,10 +33,10 @@ VARIABLES
     eventSeq,
     configEvents,
     workers,
-    projGenViolated
+    projEpochSet
 
 icVars == <<disk, diskOps, openBufs, docs, facts, queue, wsFiles, wsOpen, root,
-            summaryBytes, eventSeq, configEvents, workers, projGenViolated>>
+            summaryBytes, eventSeq, configEvents, workers, projEpochSet>>
 
 vars == <<pc, mismatch, icVars>>
 
@@ -76,7 +62,7 @@ IC == INSTANCE IndexCoord WITH
     eventSeq        <- eventSeq,
     configEvents    <- configEvents,
     workers         <- workers,
-    projGenViolated <- projGenViolated
+    projEpochSet    <- projEpochSet
 
 PostMatch(ev) ==
     /\ ev.pending = root'.pending
@@ -103,6 +89,8 @@ PostMatch(ev) ==
         /\ ev.files[u].workRead = wsFiles'[u].workRead
         /\ ev.files[u].waiting = WQWaiting(queue', u)
         /\ ev.files[u].hasFacts = facts'.entries[u].present
+        /\ ev.files[u].schemaDiagCount = wsFiles'[u].schemaDiagCount
+        /\ ev.files[u].diagCount = wsFiles'[u].diagCount
 
 Init ==
     /\ pc = 1
@@ -205,5 +193,6 @@ ModelInvariantsInv ==
     /\ IC!NoPrematureScopeComplete
     /\ IC!IdleQueueConsistent
     /\ IC!ProjectGenSoundness
+    /\ IC!OverflowDiagnosticPreserved
 
 =============================================================================

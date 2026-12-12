@@ -1,19 +1,8 @@
 -------------------- MODULE RenderCacheFSTraceValidate ---------------------
 (*
  * INSTANCE-bound NDJSON trace validation specification verifying real Go
- * `internal/rendercache` filesystem lifecycle and crash-recovery traces
- * directly against the authoritative `RenderCacheFS` behavioral specification.
- *
- * Enforces exact step-by-step parity on EVERY transition:
- *   - Every trace event executes the actual `RenderCacheFS` action (`RC!*`)
- *     via INSTANCE; illegal transitions deadlock immediately under TLC.
- *   - Every on-disk filesystem observation from real Go (`entryExists`,
- *     `markerState`, `genExists`, `tempCount`, `foreignExists`,
- *     `inspectAccepts`, `wPC`, `rPC`) MUST match the `RenderCacheFS` primed
- *     state (`TraceConformsInv`).
- *   - All `RenderCacheFS` safety invariants (`ZeroUnownedDeletionBeforeVerify`,
- *     `ZeroUnsealedDeletion`, `NoOrphanedCorruptEntry`) are re-verified at
- *     every trace state.
+ * `internal/rendercache` filesystem lifecycle, staging, split Seal/Abort,
+ * crash-recovery, and concurrency traces directly against `RenderCacheFS`.
  *)
 EXTENDS Naturals, Integers, Sequences, FiniteSets, Json, IOUtils, FilesystemModel
 
@@ -43,16 +32,19 @@ VARIABLES
     rTempHash,
     rMarkerInode,
     rMarkerHash,
-    rEmptyMode,
+    rRecoverSealed,
     deletedUnownedBeforeVerify,
     posixUnlinkToctou,
     deletedUnsealed,
-    orphanedCorrupt
+    orphanedCorrupt,
+    partialUnsealedTempCrash,
+    emptyDirAfterMarkerCrash
 
 rcVars == <<inodes, nextInode, crashUsed, advUsed, tampered,
             wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-            rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-            deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+            rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+            deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+            partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 vars == <<pc, mismatch, rcVars>>
 
@@ -79,11 +71,16 @@ RC == INSTANCE RenderCacheFS WITH
     rTempHash                  <- rTempHash,
     rMarkerInode               <- rMarkerInode,
     rMarkerHash                <- rMarkerHash,
-    rEmptyMode                 <- rEmptyMode,
+    rRecoverSealed             <- rRecoverSealed,
     deletedUnownedBeforeVerify <- deletedUnownedBeforeVerify,
     posixUnlinkToctou          <- posixUnlinkToctou,
     deletedUnsealed            <- deletedUnsealed,
-    orphanedCorrupt            <- orphanedCorrupt
+    orphanedCorrupt            <- orphanedCorrupt,
+    partialUnsealedTempCrash   <- partialUnsealedTempCrash,
+    emptyDirAfterMarkerCrash   <- emptyDirAfterMarkerCrash
+
+StageExists(inTbl) ==
+    RootLookup(inTbl, RC!BaseDirInode, RC!StageDirName) # 0
 
 EntryExists(inTbl) ==
     RootLookup(inTbl, RC!BaseDirInode, RC!EntryName) # 0
@@ -110,6 +107,7 @@ ForeignExists(inTbl) ==
     IN IsPlainDir(inTbl, dId) /\ (RootLookup(inTbl, dId, RC!ForeignFile) # 0)
 
 PostMatch(ev) ==
+    /\ ev.stageExists = StageExists(inodes')
     /\ ev.entryExists = EntryExists(inodes')
     /\ ev.markerState = MarkerTag(inodes')
     /\ ev.genExists = GenExists(inodes')
@@ -131,20 +129,48 @@ Step ==
        IN IF op = "init" THEN
               /\ pc' = pc + 1
               /\ UNCHANGED <<mismatch, rcVars>>
-          ELSE IF op = "writerCreate" THEN
-              /\ RC!WriterCreate
+          ELSE IF op = "writerCreateStage" THEN
+              /\ RC!WriterCreateStage
+              /\ mismatch' = (mismatch \/ ~PostMatch(ev))
+              /\ pc' = pc + 1
+          ELSE IF op = "writerWriteStageMarker" THEN
+              /\ RC!WriterWriteStageMarker
+              /\ mismatch' = (mismatch \/ ~PostMatch(ev))
+              /\ pc' = pc + 1
+          ELSE IF op = "writerPublishDir" THEN
+              /\ RC!WriterPublishDir
+              /\ mismatch' = (mismatch \/ ~PostMatch(ev))
+              /\ pc' = pc + 1
+          ELSE IF op = "writerCreateCrash" THEN
+              /\ RC!WriterCreateCrash
               /\ mismatch' = (mismatch \/ ~PostMatch(ev))
               /\ pc' = pc + 1
           ELSE IF op = "writerWriteGen" THEN
               /\ RC!WriterWriteGen
               /\ mismatch' = (mismatch \/ ~PostMatch(ev))
               /\ pc' = pc + 1
-          ELSE IF op = "writerSeal" THEN
-              /\ RC!WriterSeal
+          ELSE IF op = "writerSealCreateTemp" THEN
+              /\ RC!WriterSealCreateTemp(ev.tContent)
+              /\ mismatch' = (mismatch \/ ~PostMatch(ev))
+              /\ pc' = pc + 1
+          ELSE IF op = "writerSealFinishTemp" THEN
+              /\ RC!WriterSealFinishTemp
+              /\ mismatch' = (mismatch \/ ~PostMatch(ev))
+              /\ pc' = pc + 1
+          ELSE IF op = "writerSealRenameTemp" THEN
+              /\ RC!WriterSealRenameTemp
+              /\ mismatch' = (mismatch \/ ~PostMatch(ev))
+              /\ pc' = pc + 1
+          ELSE IF op = "writerSealCrash" THEN
+              /\ RC!WriterSealCrash
               /\ mismatch' = (mismatch \/ ~PostMatch(ev))
               /\ pc' = pc + 1
           ELSE IF op = "writerAbortCreateTemp" THEN
-              /\ RC!WriterAbortCreateTemp
+              /\ RC!WriterAbortCreateTemp(ev.tContent)
+              /\ mismatch' = (mismatch \/ ~PostMatch(ev))
+              /\ pc' = pc + 1
+          ELSE IF op = "writerAbortFinishTemp" THEN
+              /\ RC!WriterAbortFinishTemp
               /\ mismatch' = (mismatch \/ ~PostMatch(ev))
               /\ pc' = pc + 1
           ELSE IF op = "writerAbortRenameTemp" THEN
@@ -225,6 +251,10 @@ Step ==
               /\ pc' = pc + 1
           ELSE IF op = "removerRemoveEntryDir" THEN
               /\ RC!RemoverRemoveEntryDir
+              /\ mismatch' = (mismatch \/ ~PostMatch(ev))
+              /\ pc' = pc + 1
+          ELSE IF op = "advCreateExternalEmptyDir" THEN
+              /\ RC!AdvCreateExternalEmptyDir
               /\ mismatch' = (mismatch \/ ~PostMatch(ev))
               /\ pc' = pc + 1
           ELSE IF op = "advDropForeignFile" THEN
