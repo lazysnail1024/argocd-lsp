@@ -15,6 +15,7 @@ import (
 	"github.com/lazysnail1024/argocd-lsp/internal/analysis"
 	"github.com/lazysnail1024/argocd-lsp/internal/assets"
 	"github.com/lazysnail1024/argocd-lsp/internal/workspace"
+	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 )
 
 func runCheck(args []string, out, errOut io.Writer, opts Options) int {
@@ -39,6 +40,10 @@ func runCheck(args []string, out, errOut io.Writer, opts Options) int {
 }
 
 func checkReportContextWithOptions(parent context.Context, root, scope, file, target string, warningsAsErrors bool, opts Options) (report, int) {
+	return checkReportContextWithBuffers(parent, root, scope, file, target, warningsAsErrors, opts, nil)
+}
+
+func checkReportContextWithBuffers(parent context.Context, root, scope, file, target string, warningsAsErrors bool, opts Options, buffers map[string]source.Snapshot) (report, int) {
 	start := time.Now()
 	r := newReport("filesystem", []string{
 		"controller-admission-and-runtime",
@@ -52,7 +57,13 @@ func checkReportContextWithOptions(parent context.Context, root, scope, file, ta
 	})
 	ctx, cleanup := withCommandTimeout(parent, 5*time.Second)
 	defer cleanup()
-	input, loadErr := workspace.Load(ctx, root, scope, file, target)
+	var input workspace.Input
+	var loadErr error
+	if len(buffers) > 0 {
+		input, loadErr = workspace.LoadWithBuffers(ctx, root, scope, file, target, buffers)
+	} else {
+		input, loadErr = workspace.Load(ctx, root, scope, file, target)
+	}
 	if loadErr != nil {
 		code := "INPUT_INCOMPLETE"
 		var we *workspace.Error

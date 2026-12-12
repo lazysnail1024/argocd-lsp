@@ -8,9 +8,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/lazysnail1024/argocd-lsp/internal/rendercache"
 	"github.com/lazysnail1024/argocd-lsp/internal/workspace"
+	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 )
 
 type (
@@ -44,6 +47,7 @@ type (
 		path, chart string
 		root        *os.Root
 		identity    os.FileInfo
+		lockInfo    os.FileInfo
 	}
 )
 
@@ -392,13 +396,20 @@ func executeRender(ctx context.Context, request workspace.RenderRequest, helm, o
 
 	var store *rendercache.Store
 	var custom *customRenderOutput
+	sealed := false
 	if output == "" {
 		s, err := rendercache.Create()
 		if err != nil {
 			return report{}, 2, err
 		}
 		store = s
-		defer store.Close()
+		defer func() {
+			if sealed {
+				_ = store.Close()
+			} else {
+				_ = store.Abort()
+			}
+		}()
 		output = store.Directory
 		if _, err := renderOutputPath(output, request.Chart); err != nil {
 			return report{}, 2, fmt.Errorf("default render cache placement changed: %v", err)
@@ -409,7 +420,7 @@ func executeRender(ctx context.Context, request workspace.RenderRequest, helm, o
 			return report{}, 2, err
 		}
 		custom = c
-		defer custom.root.Close()
+		defer func() { _ = custom.close() }()
 	}
 	info.Directory = output
 
@@ -430,7 +441,11 @@ func executeRender(ctx context.Context, request workspace.RenderRequest, helm, o
 	}
 	seal := func() error {
 		if store != nil {
-			return store.Seal()
+			if err := store.Seal(); err != nil {
+				return err
+			}
+			sealed = true
+			return nil
 		}
 		return custom.check()
 	}
@@ -467,7 +482,22 @@ func executeRender(ctx context.Context, request workspace.RenderRequest, helm, o
 		info.Output = ""
 		return fail(e)
 	}
-	rep, exit := checkReportContextWithOptions(ctx, output, "", genOut, request.Target.Version, warningsAsErrors, Options{})
+	var rep report
+	var exit int
+	if len(rendered) > workspace.MaxFileText {
+		rep, exit = renderFailureReport(ctx, fmt.Errorf("file exceeds input budget: %s", genOut), info, "helm-generated")
+	} else {
+		resolvedGenOut, resErr := filepath.EvalSymlinks(genOut)
+		if resErr != nil {
+			resolvedGenOut = genOut
+		}
+		snap, snapErr := source.New(source.URI(workspace.FileURI(resolvedGenOut)), 1, string(rendered))
+		if snapErr != nil {
+			rep, exit = renderFailureReport(ctx, snapErr, info, "helm-generated")
+		} else {
+			rep, exit = checkReportContextWithBuffers(ctx, output, "", genOut, request.Target.Version, warningsAsErrors, Options{}, map[string]source.Snapshot{resolvedGenOut: snap})
+		}
+	}
 	rep.Renderer = info
 	rep.InputSource = "helm-generated"
 	if ctx.Err() != nil {
@@ -476,7 +506,11 @@ func executeRender(ctx context.Context, request workspace.RenderRequest, helm, o
 	if e := persist(rep); e != nil {
 		return fail(fmt.Errorf("retain render evidence: %w", e))
 	}
-	if finalErr := checkUnchanged("Helm executable changed before render publication"); finalErr != nil {
+	finalErr := checkUnchanged("Helm executable changed before render publication")
+	if finalErr == nil && custom != nil {
+		finalErr = custom.verifyArtifact("generated.yaml", rendered)
+	}
+	if finalErr != nil {
 		rep, exit = renderFailureReport(ctx, finalErr, info, "helm-generated")
 		if e := persist(rep); e != nil {
 			return fail(fmt.Errorf("retain render evidence: %w", e))
@@ -586,6 +620,8 @@ func rendererHash(ctx context.Context, path string) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
+const customRenderLockName = ".argocd-render.lock"
+
 func openCustomRenderOutput(path, chart string) (*customRenderOutput, error) {
 	if err := os.MkdirAll(path, 0755); err != nil {
 		return nil, err
@@ -621,7 +657,36 @@ func openCustomRenderOutput(path, chart string) (*customRenderOutput, error) {
 		out.root.Close()
 		return nil, err
 	}
+	lf, err := out.root.OpenFile(customRenderLockName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		out.root.Close()
+		if errors.Is(err, fs.ErrExist) {
+			return nil, fmt.Errorf("custom render output directory is already in use by another render-check run; select a distinct output directory")
+		}
+		return nil, err
+	}
+	lockInfo, statErr := lf.Stat()
+	closeErr := lf.Close()
+	if statErr != nil || closeErr != nil {
+		_ = out.root.Remove(customRenderLockName)
+		out.root.Close()
+		return nil, cmp.Or(statErr, closeErr)
+	}
+	out.lockInfo = lockInfo
 	return out, nil
+}
+
+func (o *customRenderOutput) close() error {
+	if o == nil || o.root == nil {
+		return nil
+	}
+	if o.lockInfo != nil {
+		if cur, err := o.root.Lstat(customRenderLockName); err == nil && cur.Mode().IsRegular() && cur.Mode()&os.ModeSymlink == 0 && os.SameFile(o.lockInfo, cur) {
+			_ = o.root.Remove(customRenderLockName)
+		}
+		o.lockInfo = nil
+	}
+	return o.root.Close()
 }
 
 func (o *customRenderOutput) check() error {
@@ -633,11 +698,44 @@ func (o *customRenderOutput) check() error {
 	if err != nil || canonical != o.path {
 		return fmt.Errorf("custom render output placement changed")
 	}
+	if o.lockInfo != nil {
+		lcur, lerr := o.root.Lstat(customRenderLockName)
+		if lerr != nil || !lcur.Mode().IsRegular() || lcur.Mode()&os.ModeSymlink != 0 || !os.SameFile(o.lockInfo, lcur) {
+			return fmt.Errorf("custom render output lock changed during run")
+		}
+	}
+	return nil
+}
+
+func (o *customRenderOutput) verifyArtifact(name string, expected []byte) error {
+	if err := o.check(); err != nil {
+		return err
+	}
+	info, err := o.root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("render artifact changed or is not a regular file: %s", name)
+	}
+	f, err := o.root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return fmt.Errorf("render artifact changed while verifying: %s", name)
+	}
+	got, err := io.ReadAll(io.LimitReader(f, int64(len(expected))+1))
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(got, expected) {
+		return fmt.Errorf("render artifact content changed before publication: %s", name)
+	}
 	return nil
 }
 
 func (o *customRenderOutput) write(name string, data []byte) error {
-	if filepath.Base(name) != name {
+	if filepath.Base(name) != name || name == customRenderLockName {
 		return fmt.Errorf("invalid render artifact name")
 	}
 	if err := o.check(); err != nil {
@@ -668,12 +766,21 @@ func (o *customRenderOutput) write(name string, data []byte) error {
 	if err := cmp.Or(writeErr, f.Close(), o.check()); err != nil {
 		return err
 	}
-	after, err := o.root.Lstat(name)
-	if before == nil && !os.IsNotExist(err) {
-		return fmt.Errorf("render output appeared during write: %s", name)
+	if before == nil {
+		if err := o.root.Link(tmp, name); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return fmt.Errorf("render output appeared during write: %s", name)
+			}
+			return err
+		}
+		return o.verifyArtifact(name, data)
 	}
-	if before != nil && (err != nil || !after.Mode().IsRegular() || after.Mode()&os.ModeSymlink != 0 || !os.SameFile(before, after)) {
+	after, err := o.root.Lstat(name)
+	if err != nil || !after.Mode().IsRegular() || after.Mode()&os.ModeSymlink != 0 || !os.SameFile(before, after) {
 		return fmt.Errorf("render output changed during write: %s", name)
 	}
-	return o.root.Rename(tmp, name)
+	if err := o.root.Rename(tmp, name); err != nil {
+		return err
+	}
+	return o.verifyArtifact(name, data)
 }

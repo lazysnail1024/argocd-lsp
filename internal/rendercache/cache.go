@@ -50,6 +50,7 @@ type (
 		DirectoryIdentity string `json:"directoryIdentity"`
 		CreatedAt         string `json:"createdAt"`
 		Sealed            bool   `json:"sealed"`
+		Removing          bool   `json:"removing,omitempty"`
 		Files             []File `json:"files"`
 	}
 	fileState struct {
@@ -76,6 +77,7 @@ type (
 		entry  Entry
 		root   *os.Root
 		info   fs.FileInfo
+		meta   manifest
 		marker fileState
 		files  []fileState
 	}
@@ -254,7 +256,7 @@ func Create() (s *Store, err error) {
 	if err != nil {
 		return nil, err
 	}
-	s.metadata = manifest{1, product, nonce, s.Directory, id, time.Now().UTC().Format(time.RFC3339Nano), false, []File{}}
+	s.metadata = manifest{SchemaVersion: 1, Product: product, Nonce: nonce, Directory: s.Directory, DirectoryIdentity: id, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Sealed: false, Files: []File{}}
 	encoded, err := json.Marshal(s.metadata)
 	if err != nil {
 		return nil, err
@@ -468,6 +470,153 @@ func (s *Store) Seal() error {
 	}
 	return nil
 }
+func allowedNames(root *os.Root, records []File) error {
+	entries, err := namesIn(root, len(artifactNames)+1)
+	if err != nil {
+		return err
+	}
+	allowed := map[string]bool{MarkerName: true}
+	for _, r := range records {
+		allowed[r.Name] = true
+	}
+	hasMarker := false
+	for _, e := range entries {
+		info, err := root.Lstat(e.Name())
+		if !allowed[e.Name()] {
+			return fmt.Errorf("cache contains an unowned file: %s", e.Name())
+		}
+		if err != nil || !regular(info) {
+			return fmt.Errorf("cache contains a symlink, directory or nonregular file: %s", e.Name())
+		}
+		if e.Name() == MarkerName {
+			hasMarker = true
+		}
+	}
+	if !hasMarker {
+		return fmt.Errorf("cache ownership marker is missing")
+	}
+	return nil
+}
+
+func writeMarkerForRemove(root *os.Root, checkPlace func() error, prev fileState, nextMeta manifest) (fileState, error) {
+	if err := checkPlace(); err != nil {
+		return fileState{}, err
+	}
+	if _, err := verifyFile(root, prev.record, prev.info); err != nil {
+		return fileState{}, err
+	}
+	encoded, err := json.Marshal(nextMeta)
+	if err != nil {
+		return fileState{}, err
+	}
+	data := append(encoded, '\n')
+	nonce, err := randomNonce()
+	if err != nil {
+		return fileState{}, err
+	}
+	tmp := ".write-" + nonce
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return fileState{}, err
+	}
+	info, infoErr := f.Stat()
+	defer func() {
+		_ = f.Close()
+		cur, e := root.Lstat(tmp)
+		if e == nil && regular(cur) && info != nil && os.SameFile(info, cur) {
+			_ = root.Remove(tmp)
+		}
+	}()
+	if infoErr != nil {
+		return fileState{}, infoErr
+	}
+	if _, err := io.Copy(f, bytes.NewReader(data)); err != nil {
+		return fileState{}, err
+	}
+	if err := f.Sync(); err != nil {
+		return fileState{}, err
+	}
+	info, err = f.Stat()
+	if err != nil {
+		return fileState{}, err
+	}
+	if err := f.Close(); err != nil {
+		return fileState{}, err
+	}
+	if err := checkPlace(); err != nil {
+		return fileState{}, err
+	}
+	if _, err := verifyFile(root, prev.record, prev.info); err != nil {
+		return fileState{}, err
+	}
+	if err := root.Rename(tmp, MarkerName); err != nil {
+		return fileState{}, err
+	}
+	rec := File{MarkerName, int64(len(data)), wt.SHA256Hex(data), uint32(info.Mode())}
+	verified, err := verifyFile(root, rec, info)
+	if err != nil {
+		return fileState{}, err
+	}
+	return fileState{rec, verified}, nil
+}
+
+func (s *Store) Abort() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	if s.metadata.Sealed {
+		s.closed = true
+		return errors.Join(s.root.Close(), s.ns.close())
+	}
+	s.closed = true
+	name := filepath.Base(s.Directory)
+	checkPlace := func() error {
+		if err := s.ns.check(); err != nil {
+			return err
+		}
+		return sameDir(s.ns.base, name, s.info)
+	}
+	var firstErr error
+	for _, st := range s.files {
+		if err := checkPlace(); err != nil {
+			firstErr = cmp.Or(firstErr, err)
+			break
+		}
+		if _, err := verifyFile(s.root, st.record, st.info); err != nil {
+			firstErr = cmp.Or(firstErr, err)
+			break
+		}
+		if err := s.root.Remove(st.record.Name); err != nil {
+			firstErr = cmp.Or(firstErr, err)
+			break
+		}
+	}
+	if firstErr == nil {
+		if err := checkPlace(); err != nil {
+			firstErr = err
+		} else if _, err := verifyFile(s.root, s.marker.record, s.marker.info); err != nil {
+			firstErr = err
+		} else if err := s.root.Remove(s.marker.record.Name); err != nil {
+			firstErr = err
+		} else if remaining, err := namesIn(s.root, len(artifactNames)+1); err != nil {
+			firstErr = err
+		} else if len(remaining) != 0 {
+			firstErr = fmt.Errorf("cache directory changed during abort; unlisted entries were preserved")
+		}
+	}
+	closeRootErr := s.root.Close()
+	if firstErr == nil && closeRootErr == nil {
+		if err := checkPlace(); err != nil {
+			firstErr = err
+		} else {
+			firstErr = s.ns.base.Remove(name)
+		}
+	}
+	return errors.Join(firstErr, closeRootErr, s.ns.close())
+}
+
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -546,17 +695,26 @@ func inspect(n *namespace, name string) (res inspected, err error) {
 		}
 		verified, err := verifyFile(res.root, r, nil)
 		if err != nil {
+			if meta.Removing && errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			return res, err
 		}
 		res.files = append(res.files, fileState{r, verified})
 	}
-	if err := exactNames(res.root, meta.Files); err != nil {
-		return res, err
+	if meta.Removing {
+		if err := allowedNames(res.root, meta.Files); err != nil {
+			return res, err
+		}
+	} else {
+		if err := exactNames(res.root, meta.Files); err != nil {
+			return res, err
+		}
 	}
 	if err := sameDir(n.base, name, res.info); err != nil {
 		return res, err
 	}
-	res.entry.Owned, res.entry.Files, res.entry.CreatedAt, res.marker = true, meta.Files, meta.CreatedAt, marker
+	res.entry.Owned, res.entry.Files, res.entry.CreatedAt, res.meta, res.marker = true, meta.Files, meta.CreatedAt, meta, marker
 	return res, nil
 }
 func List() ([]Entry, error) {
@@ -609,7 +767,16 @@ func Remove(directory string) error {
 		}
 		return sameDir(n.base, name, v.info)
 	}
-	for _, st := range append(v.files, v.marker) {
+	if !v.meta.Removing {
+		nextMeta := v.meta
+		nextMeta.Removing = true
+		updated, err := writeMarkerForRemove(v.root, checkPlace, v.marker, nextMeta)
+		if err != nil {
+			return err
+		}
+		v.marker, v.meta = updated, nextMeta
+	}
+	for _, st := range v.files {
 		if err := checkPlace(); err != nil {
 			return err
 		}
@@ -619,6 +786,18 @@ func Remove(directory string) error {
 		if err := v.root.Remove(st.record.Name); err != nil {
 			return err
 		}
+	}
+	if err := checkPlace(); err != nil {
+		return err
+	}
+	if err := exactNames(v.root, nil); err != nil {
+		return fmt.Errorf("cache directory changed during removal; unlisted entries were preserved")
+	}
+	if _, err := verifyFile(v.root, v.marker.record, v.marker.info); err != nil {
+		return err
+	}
+	if err := v.root.Remove(v.marker.record.Name); err != nil {
+		return err
 	}
 	if err := checkPlace(); err != nil {
 		return err
