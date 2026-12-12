@@ -168,18 +168,35 @@ func inputTarget(input completed, uri string) workspace.Target {
 	return workspace.Target{}
 }
 
+func readHeaderLine(reader *bufio.Reader, remaining int) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(line)+len(chunk) > remaining || (err == bufio.ErrBufferFull && len(line)+len(chunk) >= remaining) {
+			return nil, fmt.Errorf("LSP headers too large")
+		}
+		if err == nil {
+			if len(line) == 0 {
+				return chunk, nil
+			}
+			return append(line, chunk...), nil
+		}
+		if err != bufio.ErrBufferFull {
+			return nil, err
+		}
+		line = append(line, chunk...)
+	}
+}
+
 func readMessage(reader *bufio.Reader) (message, error) {
 	var m message
 	length, headers := -1, 0
 	for {
-		line, err := reader.ReadSlice('\n')
+		line, err := readHeaderLine(reader, 8192-headers)
 		if err != nil {
 			return m, err
 		}
 		headers += len(line)
-		if headers > 8192 {
-			return m, fmt.Errorf("LSP headers too large")
-		}
 		text := strings.TrimSpace(string(line))
 		if text == "" {
 			break

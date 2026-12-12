@@ -272,8 +272,10 @@ func load(ctx context.Context, root, selectedScope, selectedFile, override strin
 		pf := &pending[i]
 		snap, tgt := pf.snap, pf.tgt
 		if !pf.opened {
-			input.AcquisitionReads++
 			if usedParallel && (!pf.readAttempted || errors.Is(pf.readErr, errBudgetRetry)) {
+				if err := ctx.Err(); err != nil {
+					return input, err
+				}
 				for k := i; k < len(pending); k++ {
 					if !pending[k].opened && pending[k].data != nil {
 						pending[k].data = nil
@@ -285,6 +287,7 @@ func load(ctx context.Context, root, selectedScope, selectedFile, override strin
 				pf.data, pf.readErr = readStable(ctx, pf.resolved, *remaining)
 				pf.readAttempted = true
 			}
+			input.AcquisitionReads++
 			if pf.readErr != nil {
 				if err := ctx.Err(); err != nil {
 					return input, err
@@ -302,6 +305,7 @@ func load(ctx context.Context, root, selectedScope, selectedFile, override strin
 			}
 			var snapErr error
 			snap, snapErr = source.New(source.URI(FileURI(pf.resolved)), 1, string(pf.data))
+			pending[i].data = nil
 			if snapErr != nil {
 				return input, snapErr
 			}

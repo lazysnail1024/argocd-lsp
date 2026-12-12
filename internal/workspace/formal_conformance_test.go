@@ -2,9 +2,12 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -67,5 +70,67 @@ func TestFormalWorkspaceOwnerAndLoadRegression(t *testing.T) {
 		if !ok || pwe.Code != "INPUT_INCOMPLETE" {
 			t.Fatalf("F-10 regression (iter %d): expected deterministic INPUT_INCOMPLETE matching serial order, got %v", iter, pErr)
 		}
+	}
+}
+
+type cancelAfterNContext struct {
+	context.Context
+	limit                 int64
+	calls                 atomic.Int64
+	wastedReadStableCalls atomic.Int64
+}
+
+func (c *cancelAfterNContext) Err() error {
+	n := c.calls.Add(1)
+	if n < c.limit {
+		return nil
+	}
+	if n > c.limit {
+		var pcs [6]uintptr
+		m := runtime.Callers(2, pcs[:])
+		frames := runtime.CallersFrames(pcs[:m])
+		inReadStable := false
+		for {
+			fr, more := frames.Next()
+			if strings.Contains(fr.Function, "readStable") {
+				inReadStable = true
+			} else if inReadStable && strings.HasSuffix(fr.Function, ".load") {
+				c.wastedReadStableCalls.Add(1)
+				break
+			}
+			if !more {
+				break
+			}
+		}
+	}
+	return context.Canceled
+}
+
+// TestAudit6CancelNoWastedRetryAndMemoryRelease reproduces Defect 6:
+// when ctx cancels before parallel workers attempt reading a file, the sequential
+// merge loop previously entered !pf.readAttempted and called readStable anyway,
+// incrementing AcquisitionReads after cancellation.
+func TestAudit6CancelNoWastedRetryAndMemoryRelease(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"01-a.yaml", "02-b.yaml", "03-c.yaml", "04-d.yaml"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Sweep cancellation across every ctx.Err() boundary from discovery into the parallel worker loop.
+	canceledCount := 0
+	for limit := int64(1); limit <= 25; limit++ {
+		c := &cancelAfterNContext{Context: context.Background(), limit: limit}
+		rem := MaxRetainedText
+		inp, err := LoadBuffers(c, root, "", nil, nil, nil, &rem)
+		if errors.Is(err, context.Canceled) {
+			canceledCount++
+			if wasted := c.wastedReadStableCalls.Load(); wasted > 0 {
+				t.Fatalf("Defect 6 regression (limit=%d): called readStable %d times AFTER ctx was already canceled (AcquisitionReads=%d)", limit, wasted, inp.AcquisitionReads)
+			}
+		}
+	}
+	if canceledCount == 0 {
+		t.Fatalf("expected cancellation sweep to trigger context.Canceled at least once")
 	}
 }

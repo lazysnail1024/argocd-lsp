@@ -210,11 +210,14 @@ type (
 		Fingerprint string `json:"fingerprint"`
 	}
 	renderResponse struct {
-		ctx    context.Context
-		id     json.RawMessage
-		result RenderResult
-		proof  *renderProof
-		err    error
+		ctx              context.Context
+		id               json.RawMessage
+		result           RenderResult
+		proof            *renderProof
+		err              error
+		diskValidated    bool
+		validatedEditGen uint64
+		revalidations    int
 	}
 	renderProof struct {
 		argument       renderArgument
@@ -299,6 +302,7 @@ type (
 		event           uint64
 		configEvents    map[string]uint64
 		reconcileEvents map[string]uint64
+		tracePhase      func(step string, uri source.URI)
 	}
 	workspaceSymbol struct {
 		Name          string            `json:"name"`

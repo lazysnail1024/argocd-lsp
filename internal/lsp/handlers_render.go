@@ -27,10 +27,11 @@ func (s *Server) handleRenderCommand(m message) *rpcErr {
 	ctx, stop := context.WithTimeout(context.Background(), 30*time.Second)
 	s.requests[string(m.ID)] = pendingQuery{ctx: ctx, stop: stop}
 	s.renderBusy = true
-	copied, selRoots, target, rEvents, diskGen := maps.Clone(s.buffers), slices.Clone(s.roots), s.override, s.ws.renderEvents(s.roots), maps.Clone(s.diskGen)
+	copied, selRoots, target, rEvents, diskGen, startEditGen := maps.Clone(s.buffers), slices.Clone(s.roots), s.override, s.ws.renderEvents(s.roots), maps.Clone(s.diskGen), s.editGeneration
 	go func() {
 		var res RenderResult
 		var proof *renderProof
+		diskValidated := false
 		req, err := renderCurrent(ctx, args[0], copied, selRoots, target, rEvents, true)
 		if err == nil {
 			proof = &renderProof{argument: args[0], request: req, override: target, opened: map[string]uint64{}, diskGeneration: diskGen[req.Root]}
@@ -46,8 +47,23 @@ func (s *Server) handleRenderCommand(m message) *rpcErr {
 				SHA256:   sha256Text(copied[args[0].URI].snapshot.Text()),
 			}
 			res, err = s.renderer(ctx, req)
+			if err == nil {
+				if !proof.diskValid(ctx, copied) {
+					err = fmt.Errorf("render inputs changed while running; request a fresh render action")
+				} else {
+					diskValidated = true
+				}
+			}
 		}
-		sendOrDone(s.rendered, renderResponse{ctx: ctx, id: m.ID, result: res, proof: proof, err: err}, s.done)
+		sendOrDone(s.rendered, renderResponse{
+			ctx:              ctx,
+			id:               m.ID,
+			result:           res,
+			proof:            proof,
+			err:              err,
+			diskValidated:    diskValidated,
+			validatedEditGen: startEditGen,
+		}, s.done)
 	}()
 	return nil
 }
@@ -185,7 +201,7 @@ func renderCurrent(ctx context.Context, arg renderArgument, buffers map[string]b
 	return req, nil
 }
 
-func (proof *renderProof) valid(ctx context.Context, buffers map[string]buffer, roots []string, target string, events, disk map[string]uint64) bool {
+func (proof *renderProof) stateValid(ctx context.Context, buffers map[string]buffer, roots []string, target string, events, disk map[string]uint64) bool {
 	if proof == nil || ctx.Err() != nil || proof.override != target {
 		return false
 	}
@@ -201,8 +217,19 @@ func (proof *renderProof) valid(ctx context.Context, buffers map[string]buffer, 
 			return false
 		}
 	}
+	return true
+}
+
+func (proof *renderProof) diskValid(ctx context.Context, buffers map[string]buffer) bool {
+	if proof == nil || ctx.Err() != nil {
+		return false
+	}
 	if renderInputsSaved(ctx, proof.request, buffers) != nil {
 		return false
 	}
 	return proof.request.Revalidate(ctx) == nil
+}
+
+func (proof *renderProof) valid(ctx context.Context, buffers map[string]buffer, roots []string, target string, events, disk map[string]uint64) bool {
+	return proof.stateValid(ctx, buffers, roots, target, events, disk) && proof.diskValid(ctx, buffers)
 }

@@ -503,17 +503,26 @@ func executeRender(ctx context.Context, request workspace.RenderRequest, helm, o
 	if ctx.Err() != nil {
 		rep, exit = renderFailureReport(ctx, ctx.Err(), info, "helm-generated")
 	}
-	if e := persist(rep); e != nil {
-		return fail(fmt.Errorf("retain render evidence: %w", e))
-	}
 	finalErr := checkUnchanged("Helm executable changed before render publication")
 	if finalErr == nil && custom != nil {
 		finalErr = custom.verifyArtifact("generated.yaml", rendered)
 	}
 	if finalErr != nil {
 		rep, exit = renderFailureReport(ctx, finalErr, info, "helm-generated")
-		if e := persist(rep); e != nil {
-			return fail(fmt.Errorf("retain render evidence: %w", e))
+	}
+	if e := persist(rep); e != nil {
+		return fail(fmt.Errorf("retain render evidence: %w", e))
+	}
+	if finalErr == nil {
+		postErr := checkUnchanged("Helm executable changed before render publication")
+		if postErr == nil && custom != nil {
+			postErr = custom.verifyArtifact("generated.yaml", rendered)
+		}
+		if postErr != nil {
+			rep, exit = renderFailureReport(ctx, postErr, info, "helm-generated")
+			if e := persist(rep); e != nil {
+				return fail(fmt.Errorf("retain render evidence: %w", e))
+			}
 		}
 	}
 	if e := seal(); e != nil {
@@ -681,6 +690,9 @@ func (o *customRenderOutput) close() error {
 		return nil
 	}
 	if o.lockInfo != nil {
+		// POSIX unlinkat has no atomic unlink-if-same-inode primitive, so a same-UID
+		// adversary swapping the lock entry between Lstat and Remove is an irreducible
+		// kernel TOCTOU boundary (modeled explicitly in formal/tla/RenderWorkflow.tla).
 		if cur, err := o.root.Lstat(customRenderLockName); err == nil && cur.Mode().IsRegular() && cur.Mode()&os.ModeSymlink == 0 && os.SameFile(o.lockInfo, cur) {
 			_ = o.root.Remove(customRenderLockName)
 		}
@@ -775,6 +787,10 @@ func (o *customRenderOutput) write(name string, data []byte) error {
 		}
 		return o.verifyArtifact(name, data)
 	}
+	// Overwriting an existing file uses Lstat + Rename inside os.Root. POSIX renameat
+	// never writes through a symlink target (it replaces the directory entry itself),
+	// but has no atomic rename-if-same-inode primitive; a same-UID swap between Lstat
+	// and Rename is an irreducible kernel TOCTOU boundary (modeled in RenderWorkflow.tla).
 	after, err := o.root.Lstat(name)
 	if err != nil || !after.Mode().IsRegular() || after.Mode()&os.ModeSymlink != 0 || !os.SameFile(before, after) {
 		return fmt.Errorf("render output changed during write: %s", name)

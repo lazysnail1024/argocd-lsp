@@ -214,12 +214,13 @@ jobs:
           retention-days: 30
 
   formal-tla:
-    name: Formal TLA+ verification (SANY2 + TLC)
+    name: Formal TLA+ verification (SANY2 + TLC + NDJSON Traces)
     needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      CGO_ENABLED: '0'
+      CC: gcc-13
+      CGO_ENABLED: '1'
       GOWORK: 'off'
       GOTOOLCHAIN: local
     steps:
@@ -250,11 +251,15 @@ jobs:
           mkdir -p "$cache_dir"
           curl -fsSL --retry 3 -o "${cache_dir}/tla2tools.jar" \
             "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
+          curl -fsSL --retry 3 -o "${cache_dir}/CommunityModules-deps.jar" \
+            "https://github.com/tlaplus/CommunityModules/releases/download/202612012002/CommunityModules-deps.jar"
           sha256sum -c <<EOF
           f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a  ${cache_dir}/tla2tools.jar
+          8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d  ${cache_dir}/CommunityModules-deps.jar
           EOF
           echo "TLA2TOOLS_JAR=${cache_dir}/tla2tools.jar" >> "$GITHUB_ENV"
-      - name: Run SANY2 and TLC formal verification suite
+          echo "TLA_COMMUNITY_JAR=${cache_dir}/CommunityModules-deps.jar" >> "$GITHUB_ENV"
+      - name: Run SANY2, TLC models, and Go-to-TLA+ NDJSON trace validation
         shell: bash
         run: go run -mod=readonly ./tools/devtool formal-tla --output artifacts/formal-tla
       - name: Retain formal TLA+ verification report
