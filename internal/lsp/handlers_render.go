@@ -27,13 +27,13 @@ func (s *Server) handleRenderCommand(m message) *rpcErr {
 	ctx, stop := context.WithTimeout(context.Background(), 30*time.Second)
 	s.requests[string(m.ID)] = pendingQuery{ctx: ctx, stop: stop}
 	s.renderBusy = true
-	copied, selRoots, target, rEvents := maps.Clone(s.buffers), slices.Clone(s.roots), s.override, s.ws.renderEvents(s.roots)
+	copied, selRoots, target, rEvents, diskGen := maps.Clone(s.buffers), slices.Clone(s.roots), s.override, s.ws.renderEvents(s.roots), maps.Clone(s.diskGen)
 	go func() {
 		var res RenderResult
 		var proof *renderProof
 		req, err := renderCurrent(ctx, args[0], copied, selRoots, target, rEvents, true)
 		if err == nil {
-			proof = &renderProof{argument: args[0], request: req, override: target, opened: map[string]uint64{}}
+			proof = &renderProof{argument: args[0], request: req, override: target, opened: map[string]uint64{}, diskGeneration: diskGen[req.Root]}
 			for uri, b := range copied {
 				if path, e := workspace.PathFromURI(uri); e == nil && renderInput(req, path) {
 					proof.opened[uri] = uint64(b.revision)
@@ -185,14 +185,14 @@ func renderCurrent(ctx context.Context, arg renderArgument, buffers map[string]b
 	return req, nil
 }
 
-func (proof *renderProof) valid(ctx context.Context, buffers map[string]buffer, roots []string, target string, events map[string]uint64) bool {
+func (proof *renderProof) valid(ctx context.Context, buffers map[string]buffer, roots []string, target string, events, disk map[string]uint64) bool {
 	if proof == nil || ctx.Err() != nil || proof.override != target {
 		return false
 	}
 	cur := slices.Clone(roots)
 	slices.Sort(cur)
 	path, err := workspace.PathFromURI(proof.argument.URI)
-	if !slices.Equal(cur, proof.request.Roots) || err != nil || workspace.Owner(roots, path) != proof.request.Root || events[proof.request.Root] != proof.argument.RootEvent {
+	if !slices.Equal(cur, proof.request.Roots) || err != nil || workspace.Owner(roots, path) != proof.request.Root || events[proof.request.Root] != proof.argument.RootEvent || disk[proof.request.Root] != proof.diskGeneration {
 		return false
 	}
 	for uri, rev := range proof.opened {
@@ -201,5 +201,8 @@ func (proof *renderProof) valid(ctx context.Context, buffers map[string]buffer, 
 			return false
 		}
 	}
-	return renderInputsSaved(ctx, proof.request, buffers) == nil
+	if renderInputsSaved(ctx, proof.request, buffers) != nil {
+		return false
+	}
+	return proof.request.Revalidate(ctx) == nil
 }

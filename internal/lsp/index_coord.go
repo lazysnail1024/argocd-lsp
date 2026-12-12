@@ -255,8 +255,9 @@ func newWorkspaceIndexWithOptions(sharedSchemas *analysis.SchemaCache, trace boo
 		roots:        map[string]*indexedRoot{},
 		files:        map[source.URI]*indexedFile{},
 		open:         map[source.URI]buffer{},
-		schemas:      sharedSchemas,
-		configEvents: map[string]uint64{},
+		schemas:         sharedSchemas,
+		configEvents:    map[string]uint64{},
+		reconcileEvents: map[string]uint64{},
 	}
 	idx.analyzer.SetSchemaCache(sharedSchemas)
 	return idx
@@ -282,6 +283,13 @@ func (s *workspaceIndex) checkCatalog(root string, cat *workspace.Catalog) (*ind
 
 func (s *workspaceIndex) invalidateRoot(root string) {
 	s.withLock(func() { s.event++; s.configEvents[root] = s.event })
+}
+
+func (s *workspaceIndex) markReconcile(root string) {
+	if root == "" {
+		return
+	}
+	s.withLock(func() { s.event++; s.reconcileEvents[root] = s.event })
 }
 
 func (s *workspaceIndex) renderEvents(roots []string) map[string]uint64 {
@@ -381,6 +389,9 @@ func (s *workspaceIndex) enqueue(uri source.URI, read bool, priority shared.Prio
 		s.queueStarted[uri] = time.Now()
 	}
 	cp := *file
+	if file.revision == 0 {
+		read = true
+	}
 	addRead := 0
 	if read && !file.workRead {
 		addRead = 1
@@ -464,6 +475,7 @@ func (s *workspaceIndex) apply(ctx context.Context, roots []string, buffers map[
 				s.clearRootFilesLocked(root, nil, &publications)
 				delete(s.roots, root)
 				delete(s.configEvents, root)
+				delete(s.reconcileEvents, root)
 			}
 		}
 	})
@@ -474,10 +486,10 @@ func (s *workspaceIndex) apply(ctx context.Context, roots []string, buffers map[
 	}
 	for _, path := range roots {
 		var prev *indexedRoot
-		var configEvent uint64
+		var configEvent, reconcileEvent uint64
 		var reset, forced bool
 		s.withRLock(func() {
-			prev, configEvent = s.roots[path], s.configEvents[path]
+			prev, configEvent, reconcileEvent = s.roots[path], s.configEvents[path], s.reconcileEvents[path]
 			reset, forced = prev == nil || ownershipChanged(path) || oldOverride != override, events.reset[path]
 		})
 		if !reset && !forced && !events.reconcile[path] {
@@ -525,6 +537,7 @@ func (s *workspaceIndex) apply(ctx context.Context, roots []string, buffers map[
 				projectGeneration: map[string]uint64{},
 				deferredDomain:    map[source.URI]bool{},
 				configEvent:       configEvent,
+				reconcileTarget:   reconcileEvent,
 			}
 			s.roots[path] = root
 			if err == nil {
@@ -594,6 +607,7 @@ func (s *workspaceIndex) apply(ctx context.Context, roots []string, buffers map[
 		}
 		for path := range events.reconcile {
 			if root := s.roots[path]; root != nil && root.catalog != nil {
+				root.reconcileTarget = s.reconcileEvents[path]
 				if root.scanner == nil {
 					s.startScan(root)
 				} else {
@@ -649,7 +663,23 @@ func boundedDiagnostics(values []analysis.Diagnostic) ([]analysis.Diagnostic, bo
 }
 
 func (s *workspaceIndex) scopeComplete(root *indexedRoot, scope string) bool {
-	return root != nil && root.catalog != nil && root.err == nil && root.discovered && root.scanComplete && root.scopeReads[scope] == 0 && root.scopeReads[""] == 0 && root.scopeInvalid[scope] == 0 && root.scopeInvalid[""] == 0 && !strings.HasPrefix(scope, "isolated:") && s.configEvents[root.catalog.Input.Root] == root.configEvent && root.issues[scope] == 0 && root.issues[""] == 0
+	return s.scopeCompleteExcluding(root, scope, false, "")
+}
+
+func (s *workspaceIndex) scopeCompleteExcluding(root *indexedRoot, scope string, heldRead bool, readScope string) bool {
+	if root == nil || root.catalog == nil || root.err != nil || !root.discovered || !root.scanComplete || strings.HasPrefix(scope, "isolated:") || s.configEvents[root.catalog.Input.Root] != root.configEvent || s.reconcileEvents[root.catalog.Input.Root] != root.reconcileEvent || root.issues[scope] != 0 || root.issues[""] != 0 || root.scopeInvalid[scope] != 0 || root.scopeInvalid[""] != 0 {
+		return false
+	}
+	sr, srEmpty := root.scopeReads[scope], root.scopeReads[""]
+	if heldRead {
+		if readScope == scope {
+			sr--
+		}
+		if readScope == "" {
+			srEmpty--
+		}
+	}
+	return sr <= 0 && srEmpty <= 0
 }
 
 func hasProject(summary analysis.Summary) bool {
@@ -708,7 +738,7 @@ func (s *workspaceIndex) related(file *indexedFile, facts index.Facts, reference
 	return docs, complete
 }
 
-func (s *workspaceIndex) domain(ctx context.Context, file *indexedFile) ([]analysis.Diagnostic, int) {
+func (s *workspaceIndex) domain(ctx context.Context, file *indexedFile, heldRead bool, readScope string) ([]analysis.Diagnostic, int) {
 	if len(file.summary.Documents) == 0 {
 		return file.schema, 0
 	}
@@ -718,7 +748,7 @@ func (s *workspaceIndex) domain(ctx context.Context, file *indexedFile) ([]analy
 	s.withRLock(func() {
 		if root := s.roots[file.root]; root != nil && root.catalog != nil {
 			entry, _, _ := s.facts.GetFile(file.uri)
-			catalog, complete = root.catalog, s.scopeComplete(root, file.target.Scope)
+			catalog, complete = root.catalog, s.scopeCompleteExcluding(root, file.target.Scope, heldRead, readScope)
 			docs, _ = s.related(file, entry.Facts, false, nil)
 		}
 	})
@@ -744,7 +774,7 @@ func (s *workspaceIndex) domain(ctx context.Context, file *indexedFile) ([]analy
 	return diags, len(docs)
 }
 
-func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool, releaseRead func(), analyzer *analysis.Analyzer, result *completed) {
+func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool, readScope string, releaseReadLocked func(), analyzer *analysis.Analyzer, result *completed) {
 	var old *indexedFile
 	var root *indexedRoot
 	var b buffer
@@ -895,8 +925,7 @@ func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool,
 			result.unchIn = false
 		}
 	}
-	releaseRead()
-	diags, count := s.domain(ctx, file)
+	diags, count := s.domain(ctx, file, read, readScope)
 	result.stats.DomainDocuments += count
 	diags, limited := boundedDiagnostics(diags)
 	cp, phase, ok := *file, "workspace", false
@@ -904,6 +933,7 @@ func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool,
 	s.withLock(func() {
 		cur := s.files[uri]
 		if cur == nil || cur.event != expectedEvent || cur.invalidated {
+			releaseReadLocked()
 			return
 		}
 		ok, cp.bytes = true, retainedFileBytes(&cp)
@@ -916,6 +946,7 @@ func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool,
 			cp.bytes, diags = retainedFileBytes(&cp), cp.diagnostics
 		}
 		s.summaryBytes, s.files[uri] = s.summaryBytes+cp.bytes-cur.bytes, &cp
+		releaseReadLocked()
 		if !root.discovered || root.scopeReads[file.target.Scope] > 0 || root.scopeReads[""] > 0 {
 			phase = "document"
 			if root.discovered {
@@ -976,16 +1007,24 @@ func (s *workspaceIndex) runPopped(ctx context.Context, w poppedWork, analyzer *
 	fileCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
 	released := false
-	releaseRead := func() {
+	releaseReadLocked := func() {
 		if w.read && !released {
 			released = true
 			if w.root != nil {
-				s.withLock(func() { w.root.readPending--; w.root.scopeReads[w.readScope]-- })
+				w.root.readPending--
+				w.root.scopeReads[w.readScope]--
+				if w.root.discovered && w.root.readPending == 0 && !w.root.rescan {
+					w.root.reconcileEvent = w.root.reconcileTarget
+				}
 			}
 		}
 	}
-	defer releaseRead()
-	s.process(fileCtx, w.job.URI, w.read, releaseRead, analyzer, out)
+	defer func() {
+		if w.read && !released {
+			s.withLock(releaseReadLocked)
+		}
+	}()
+	s.process(fileCtx, w.job.URI, w.read, w.readScope, releaseReadLocked, analyzer, out)
 }
 
 func (s *workspaceIndex) processNext(ctx context.Context, result *completed) bool {
@@ -1066,6 +1105,9 @@ func (s *workspaceIndex) advance(ctx context.Context, epoch uint64, roots []stri
 						}
 					}
 				}
+				if root.readPending == 0 && !root.rescan {
+					root.reconcileEvent = root.reconcileTarget
+				}
 			}
 		})
 	}
@@ -1131,6 +1173,9 @@ func (s *workspaceIndex) advance(ctx context.Context, epoch uint64, roots []stri
 					uri = s.open[source.URI(uri)].uri
 				}
 				result.publications = append(result.publications, publication{uri: uri, diagnostics: []analysis.Diagnostic{inputDiagnostic(uri, root.err)}})
+			}
+			if root.discovered && root.readPending == 0 && !root.rescan {
+				root.reconcileEvent = root.reconcileTarget
 			}
 			if root.discovered && root.pending == 0 && !root.rescan {
 				root.passActive = false
@@ -1575,14 +1620,19 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 		}
 	}
 	if m.Method == "textDocument/hover" || m.Method == "textDocument/documentSymbol" {
+		var recEvent uint64
 		if err := s.withQueryRLock(ctx, func() error {
-			_, err := s.checkCatalog(catalog.Input.Root, catalog)
-			return err
+			r, err := s.checkCatalog(catalog.Input.Root, catalog)
+			if err != nil {
+				return err
+			}
+			recEvent = r.reconcileEvent
+			return nil
 		}); err != nil {
 			result.err = err
 			return result
 		}
-		proof := &readProof{engine: s, catalog: catalog, scope: indexScope(catalog.Input.Root, file.Target.Scope), scopeName: file.Target.Scope, localOnly: true, hashes: map[source.URI][32]byte{}}
+		proof := &readProof{engine: s, catalog: catalog, scope: indexScope(catalog.Input.Root, file.Target.Scope), scopeName: file.Target.Scope, localOnly: true, diskLocal: !opened, reconcileEvent: recEvent, hashes: map[source.URI][32]byte{}}
 		if !opened {
 			proof.hashes[canonURI(path)] = snapHash
 		}
@@ -1676,6 +1726,7 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 			scopeName:         selected.target.Scope,
 			complete:          complete,
 			diskLocal:         chartScan.touchedDisk,
+			reconcileEvent:    root.reconcileEvent,
 			hashes:            map[source.URI][32]byte{},
 			candidates:        map[index.Key][]index.Definition{},
 			uses:              map[index.Key][]index.Use{},
@@ -1775,6 +1826,9 @@ func (s *workspaceIndex) query(ctx context.Context, m message, latest, local com
 			}
 		}
 	} else {
+		if len(summary.Repositories) > 0 && len(catalog.Input.Config.Repositories) > 0 {
+			proof.diskLocal = true
+		}
 		paths, err = catalog.LocalPaths(ctx, summary.Repositories)
 	}
 	complete = complete && err == nil && !checked.Incomplete
@@ -1801,7 +1855,7 @@ func (s *workspaceIndex) proofValid(proof *readProof) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	root := s.roots[proof.root]
-	if root == nil || root.catalog != proof.catalog || s.configEvents[proof.root] != root.configEvent || (proof.complete && !s.scopeComplete(root, proof.scopeName)) || (proof.allProjects && root.projectGeneration[proof.scopeName] != proof.projectGeneration) {
+	if root == nil || root.catalog != proof.catalog || s.configEvents[proof.root] != root.configEvent || s.reconcileEvents[proof.root] != root.reconcileEvent || proof.reconcileEvent != root.reconcileEvent || (proof.complete && !s.scopeComplete(root, proof.scopeName)) || (proof.allProjects && root.projectGeneration[proof.scopeName] != proof.projectGeneration) {
 		return false
 	}
 	if proof.allScope {
@@ -1925,9 +1979,10 @@ func (s *workspaceIndex) collectSymbols(ctx context.Context, rootPath, scope, qu
 
 func (s *workspaceIndex) workspaceSymbols(ctx context.Context, query string) ([]workspaceSymbol, *symbolReadProof, bool, error) {
 	proof := &symbolReadProof{
-		catalogs: map[string]*workspace.Catalog{},
-		events:   map[string]uint64{},
-		files:    map[source.URI]source.Revision{},
+		catalogs:        map[string]*workspace.Catalog{},
+		events:          map[string]uint64{},
+		reconcileEvents: map[string]uint64{},
+		files:           map[source.URI]source.Revision{},
 	}
 	collected := symbolCollection{complete: true}
 	var roots []string
@@ -1948,6 +2003,7 @@ func (s *workspaceIndex) workspaceSymbols(ctx context.Context, query string) ([]
 				catalog = root.catalog
 				proof.catalogs[rootPath] = root.catalog
 				proof.events[rootPath] = root.configEvent
+				proof.reconcileEvents[rootPath] = root.reconcileEvent
 			}
 			return nil
 		}); err != nil {
@@ -1990,7 +2046,7 @@ func (s *workspaceIndex) symbolsValid(proof *symbolReadProof) bool {
 	defer s.mu.RUnlock()
 	for path, catalog := range proof.catalogs {
 		root := s.roots[path]
-		if root == nil || root.catalog != catalog || s.configEvents[path] != proof.events[path] {
+		if root == nil || root.catalog != catalog || s.configEvents[path] != proof.events[path] || s.reconcileEvents[path] != root.reconcileEvent || proof.reconcileEvents[path] != root.reconcileEvent {
 			return false
 		}
 	}

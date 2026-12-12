@@ -109,8 +109,10 @@ func analyze(ctx context.Context, epoch uint64, roots []string, buffers map[stri
 	for uri, b := range buffers {
 		if file, ok := resolvedPaths[uri]; documentURI == "" || file == selectedFile || file == selectedConfig {
 			if b.unavailable != "" {
-				result.failures[workspace.Owner(roots, file)] = &workspace.Error{Code: "INPUT_BUDGET_EXCEEDED", Message: b.unavailable}
-				result.publications = append(result.publications, publication{"", uri, optVer(buffers, uri), []analysis.Diagnostic{diag(uri, "INPUT_BUDGET_EXCEEDED", 1, b.unavailable)}})
+				if owner := workspace.Owner(roots, file); owner != "" {
+					result.failures[owner] = &workspace.Error{Code: "INPUT_BUDGET_EXCEEDED", Message: b.unavailable}
+					result.publications = append(result.publications, publication{"", uri, optVer(buffers, uri), []analysis.Diagnostic{diag(uri, "INPUT_BUDGET_EXCEEDED", 1, b.unavailable)}})
+				}
 			} else if ok {
 				openFiles[file] = b.snapshot
 			}
@@ -281,7 +283,8 @@ rootLoop:
 	}
 	for uri := range buffers {
 		path, ok := resolvedPaths[uri]
-		if ok && !pubURIs[uri] && (documentURI == "" || path == selectedFile || path == selectedConfig) && workspace.Owner(roots, path) != "" {
+		owner := workspace.Owner(roots, path)
+		if ok && !pubURIs[uri] && (documentURI == "" || path == selectedFile || path == selectedConfig) && owner != "" && result.failures[owner] == nil {
 			result.publications = append(result.publications, publication{"", uri, optVer(buffers, uri), []analysis.Diagnostic{}})
 		}
 	}

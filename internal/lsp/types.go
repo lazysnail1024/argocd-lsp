@@ -217,10 +217,11 @@ type (
 		err    error
 	}
 	renderProof struct {
-		argument renderArgument
-		request  workspace.RenderRequest
-		override string
-		opened   map[string]uint64
+		argument       renderArgument
+		request        workspace.RenderRequest
+		override       string
+		opened         map[string]uint64
+		diskGeneration uint64
 	}
 	candidateFileIdentity struct {
 		SHA256   string `json:"sha256"`
@@ -239,18 +240,18 @@ type (
 		Target      candidateFileIdentity     `json:"target"`
 	}
 	readProof struct {
-		engine                                             *workspaceIndex
-		catalog                                            *workspace.Catalog
-		scope                                              index.Scope
-		scopeName, root, override                          string
-		complete, allProjects, localOnly, allScope, diskLocal bool
-		projectGeneration, scopeGeneration, diskGeneration uint64
-		hashes                                             map[source.URI][32]byte
-		candidates                                         map[index.Key][]index.Definition
-		uses                                               map[index.Key][]index.Use
-		files, knownFiles                                  map[string]bool
-		filePaths                                          map[string]string
-		buffers                                            map[string]buffer
+		engine                                                             *workspaceIndex
+		catalog                                                            *workspace.Catalog
+		scope                                                              index.Scope
+		scopeName, root, override                                          string
+		complete, allProjects, localOnly, allScope, diskLocal              bool
+		projectGeneration, scopeGeneration, diskGeneration, reconcileEvent uint64
+		hashes                                                             map[source.URI][32]byte
+		candidates                                                         map[index.Key][]index.Definition
+		uses                                                               map[index.Key][]index.Use
+		files, knownFiles                                                  map[string]bool
+		filePaths                                                          map[string]string
+		buffers                                                            map[string]buffer
 	}
 	workspaceEvents struct{ files, reset, reconcile map[string]bool }
 	indexedFile     struct {
@@ -278,7 +279,7 @@ type (
 		issues, scopeReads, scopeInvalid                          map[string]int
 		projectGeneration                                         map[string]uint64
 		deferredDomain                                            map[source.URI]bool
-		configEvent                                               uint64
+		configEvent, reconcileEvent, reconcileTarget              uint64
 	}
 	workspaceIndex struct {
 		queueStarted    map[source.URI]time.Time
@@ -297,6 +298,7 @@ type (
 		closed, running bool
 		event           uint64
 		configEvents    map[string]uint64
+		reconcileEvents map[string]uint64
 	}
 	workspaceSymbol struct {
 		Name          string            `json:"name"`
@@ -305,9 +307,10 @@ type (
 		ContainerName string            `json:"containerName"`
 	}
 	symbolReadProof struct {
-		catalogs map[string]*workspace.Catalog
-		events   map[string]uint64
-		files    map[source.URI]source.Revision
+		catalogs        map[string]*workspace.Catalog
+		events          map[string]uint64
+		reconcileEvents map[string]uint64
+		files           map[source.URI]source.Revision
 	}
 	symbolEntry struct {
 		symbol   workspaceSymbol
