@@ -4,11 +4,11 @@
   "contractSha256": "30456eeab6cca3e24705c6cdfb5fc606157b64789fff103db367776043f2fe25",
   "provider": "k8s-crd-toolkit",
   "module": "github.com/lazysnail1024/k8s-crd-toolkit",
-  "implementationVersion": "v0.0.1-alpha.5",
-  "implementationCommit": "552a0fbdaa49f7c02bff94d000256742cfebc30e",
+  "implementationVersion": "v0.0.1-alpha.6",
+  "implementationCommit": "08eb413f99ea2af8ac75bc95e67e5d33d05fa322",
   "ready": true,
   "implementationSource": "go-module-tag",
-  "sourceSHA256": "5ff99cd87b63ee635ad32c61baa7daa5a9ae026b2a3ec46529a451d69708c0a6",
-  "zipSHA256": "1c5fafb95e7d42ed0938dfbd9a376b807e044f8ed1aecd695d4e05a66a989089",
+  "sourceSHA256": "5f66e53187e2de9e8f4b3e74d368902ec36f0d6f8510a6f7d0c9b6a2a8741b0a",
+  "zipSHA256": "4091d81c4a7f9731ee78473d9ed5c952bb57068738d4e587a58ec085134b09b3",
   "published": true
 }
