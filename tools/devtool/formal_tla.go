@@ -16,7 +16,7 @@ import (
 	wt "github.com/lazysnail1024/argocd-lsp/internal/worktrace"
 )
 
-const (
+var (
 	pinnedTLA2ToolsSHA256        = "f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a"
 	pinnedCommunityModulesSHA256 = "8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d"
 )
@@ -58,16 +58,22 @@ var (
 		// Positive real Go execution traces (must PASS with 0 errors and deadlock checking enabled).
 		{Name: "LSPServer", Spec: "LSPServerTraceValidate.tla", Config: "LSPServerTraceValidate.cfg", TraceFile: "lspserver.ndjson"},
 		{Name: "IndexCoord", Spec: "IndexCoordTraceValidate.tla", Config: "IndexCoordTraceValidate.cfg", TraceFile: "indexcoord.ndjson"},
+		{Name: "RenderCacheFS_CreateStageConcurrent", Spec: "RenderCacheFSTraceValidate.tla", Config: "RenderCacheFSTraceValidate.cfg", TraceFile: "rendercache_create_stage_concurrent.ndjson"},
+		{Name: "RenderCacheFS_SealTempCrash", Spec: "RenderCacheFSTraceValidate.tla", Config: "RenderCacheFSTraceValidate.cfg", TraceFile: "rendercache_seal_temp_crash.ndjson"},
 		{Name: "RenderCacheFS_WriteTempCrash", Spec: "RenderCacheFSTraceValidate.tla", Config: "RenderCacheFSTraceValidate.cfg", TraceFile: "rendercache_writetemp_crash.ndjson"},
-		{Name: "RenderCacheFS_MarkerCrash", Spec: "RenderCacheFSTraceValidate.tla", Config: "RenderCacheFSTraceValidate.cfg", TraceFile: "rendercache_marker_crash.ndjson"},
 		{Name: "RenderCacheFS_Abort", Spec: "RenderCacheFSTraceValidate.tla", Config: "RenderCacheFSTraceValidate.cfg", TraceFile: "rendercache_abort.ndjson"},
 		{Name: "RenderCacheFS_ForeignRefusal", Spec: "RenderCacheFSTraceValidate.tla", Config: "RenderCacheFSTraceValidate.cfg", TraceFile: "rendercache_foreign_refusal.ndjson"},
+		{Name: "RenderCacheFS_ExternalEmptyRefusal", Spec: "RenderCacheFSTraceValidate.tla", Config: "RenderCacheFSTraceValidate.cfg", TraceFile: "rendercache_external_empty_refusal.ndjson"},
 		// Tampered negative-control traces (must FAIL in TLC with expected violation).
 		{Name: "Neg_LSPServer_BadRev", Spec: "LSPServerTraceValidate.tla", Config: "LSPServerTraceValidate.cfg", TraceFile: "lspserver_bad_rev.ndjson", ExpectFail: true, ExpectErrText: "Invariant TraceConformsInv is violated"},
 		{Name: "Neg_LSPServer_BadDowngrade", Spec: "LSPServerTraceValidate.tla", Config: "LSPServerTraceValidate.cfg", TraceFile: "lspserver_bad_downgrade.ndjson", ExpectFail: true, ExpectErrText: "Invariant TraceConformsInv is violated"},
+		{Name: "Neg_LSPServer_BadIllegalOrder", Spec: "LSPServerTraceValidate.tla", Config: "LSPServerTraceValidate.cfg", TraceFile: "lspserver_bad_illegal_order.ndjson", ExpectFail: true, ExpectErrText: "Deadlock reached"},
 		{Name: "Neg_IndexCoord_BadProjGen", Spec: "IndexCoordTraceValidate.tla", Config: "IndexCoordTraceValidate.cfg", TraceFile: "indexcoord_bad_projgen.ndjson", ExpectFail: true, ExpectErrText: "Invariant TraceConformsInv is violated"},
+		{Name: "Neg_IndexCoord_BadOverflowWipe", Spec: "IndexCoordTraceValidate.tla", Config: "IndexCoordTraceValidate.cfg", TraceFile: "indexcoord_bad_overflow_wipe.ndjson", ExpectFail: true, ExpectErrText: "Invariant TraceConformsInv is violated"},
 		{Name: "Neg_IndexCoord_BadIllegalPhase", Spec: "IndexCoordTraceValidate.tla", Config: "IndexCoordTraceValidate.cfg", TraceFile: "indexcoord_bad_illegal_phase.ndjson", ExpectFail: true, ExpectErrText: "Deadlock reached"},
+		{Name: "Neg_IndexCoord_BadIllegalEnqueue", Spec: "IndexCoordTraceValidate.tla", Config: "IndexCoordTraceValidate.cfg", TraceFile: "indexcoord_bad_illegal_enqueue.ndjson", ExpectFail: true, ExpectErrText: "Deadlock reached"},
 		{Name: "Neg_RenderCacheFS_BadAcceptForeign", Spec: "RenderCacheFSTraceValidate.tla", Config: "RenderCacheFSTraceValidate.cfg", TraceFile: "rendercache_bad_accept_foreign.ndjson", ExpectFail: true, ExpectErrText: "Invariant TraceConformsInv is violated"},
+		{Name: "Neg_RenderCacheFS_BadAcceptEmpty", Spec: "RenderCacheFSTraceValidate.tla", Config: "RenderCacheFSTraceValidate.cfg", TraceFile: "rendercache_bad_accept_empty.ndjson", ExpectFail: true, ExpectErrText: "Invariant TraceConformsInv is violated"},
 		{Name: "Neg_RenderCacheFS_BadIllegalOrder", Spec: "RenderCacheFSTraceValidate.tla", Config: "RenderCacheFSTraceValidate.cfg", TraceFile: "rendercache_bad_illegal_order.ndjson", ExpectFail: true, ExpectErrText: "Deadlock reached"},
 	}
 )
@@ -137,6 +143,20 @@ func collectTLAFiles(dir string) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+func parseTLCStates(outStr string) (generated, distinct, left int64, ok bool) {
+	m := reTLCStates.FindStringSubmatch(outStr)
+	if len(m) != 4 {
+		return 0, 0, 0, false
+	}
+	g, err1 := strconv.ParseInt(m[1], 10, 64)
+	d, err2 := strconv.ParseInt(m[2], 10, 64)
+	l, err3 := strconv.ParseInt(m[3], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, false
+	}
+	return g, d, l, true
 }
 
 func checkCleanTLADir(dir string) {
@@ -234,12 +254,10 @@ func cmdFormalTLA(args []string) error {
 			wt.Reqf(runErr == nil && strings.Contains(outStr, "Model checking completed. No error has been found."),
 				"TLC model %s (%s) failed: err=%v\n%s", mc.Name, mc.Config, runErr, outStr)
 
-			var generated, distinct, left int64
-			if m := reTLCStates.FindStringSubmatch(outStr); len(m) == 4 {
-				generated, _ = strconv.ParseInt(m[1], 10, 64)
-				distinct, _ = strconv.ParseInt(m[2], 10, 64)
-				left, _ = strconv.ParseInt(m[3], 10, 64)
-			}
+			generated, distinct, left, parsed := parseTLCStates(outStr)
+			wt.Reqf(parsed && generated > 0 && distinct > 0,
+				"TLC model %s did not report valid positive state counts (parsed=%v generated=%d distinct=%d):\n%s",
+				mc.Name, parsed, generated, distinct, outStr)
 			wt.Reqf(left == 0, "TLC model %s did not finish exhaustively: %d states left on queue", mc.Name, left)
 
 			elapsed := time.Since(mStart).Milliseconds()
@@ -300,12 +318,7 @@ func cmdFormalTLA(args []string) error {
 			outBytes, runErr := cmd.CombinedOutput()
 			outStr := string(outBytes)
 
-			var generated, distinct, left int64
-			if m := reTLCStates.FindStringSubmatch(outStr); len(m) == 4 {
-				generated, _ = strconv.ParseInt(m[1], 10, 64)
-				distinct, _ = strconv.ParseInt(m[2], 10, 64)
-				left, _ = strconv.ParseInt(m[3], 10, 64)
-			}
+			generated, distinct, left, parsed := parseTLCStates(outStr)
 			elapsed := time.Since(tStart).Milliseconds()
 
 			if tc.ExpectFail {
@@ -313,6 +326,9 @@ func cmdFormalTLA(args []string) error {
 					"negative control trace %s unexpectedly PASSED TLC!\n%s", tc.Name, outStr)
 				wt.Reqf(tc.ExpectErrText == "" || strings.Contains(outStr, tc.ExpectErrText),
 					"negative control trace %s failed with unexpected output (want %q):\n%s", tc.Name, tc.ExpectErrText, outStr)
+				wt.Reqf(parsed && distinct > 0,
+					"negative control trace %s did not report valid positive TLC state counts (parsed=%v distinct=%d):\n%s",
+					tc.Name, parsed, distinct, outStr)
 				fmt.Printf("TRACE neg-ok %-34s rejected=%q distinct=%-4d (%dms)\n", tc.Name, tc.ExpectErrText, distinct, elapsed)
 				negReports = append(negReports, M{
 					"name":            tc.Name,
@@ -327,6 +343,9 @@ func cmdFormalTLA(args []string) error {
 			} else {
 				wt.Reqf(runErr == nil && strings.Contains(outStr, "Model checking completed. No error has been found."),
 					"positive trace %s (%s) failed TLC: err=%v\n%s", tc.Name, tc.TraceFile, runErr, outStr)
+				wt.Reqf(parsed && generated > 0 && distinct > 0,
+					"positive trace %s did not report valid positive state counts (parsed=%v generated=%d distinct=%d):\n%s",
+					tc.Name, parsed, generated, distinct, outStr)
 				wt.Reqf(left == 0, "positive trace %s did not finish exhaustively: %d states left on queue", tc.Name, left)
 				fmt.Printf("TRACE ok     %-34s distinct=%-4d generated=%-4d (%dms)\n", tc.Name, distinct, generated, elapsed)
 				traceReports = append(traceReports, M{

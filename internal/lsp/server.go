@@ -65,8 +65,9 @@ type Server struct {
 	published    map[string]publishedDiagnostic
 	docPublished map[string]publication
 
-	epoch          uint64
-	editGeneration uint64
+	epoch            uint64
+	editGeneration   uint64
+	renderGeneration uint64
 	initialized    bool
 	shutdown       bool
 	canEdit        bool
@@ -250,6 +251,9 @@ func (s *Server) Run() int {
 					s.workEvents.reconcile[r] = true
 					s.ws.markReconcile(r)
 				}
+				if len(s.roots) > 0 {
+					s.renderGeneration++
+				}
 				s.launch(false)
 			}
 		case r := <-s.rendered:
@@ -360,6 +364,7 @@ func (s *Server) arm(d time.Duration) {
 func (s *Server) launch(inputChanged bool) {
 	if inputChanged {
 		s.editGeneration++
+		s.renderGeneration++
 		s.docPd = true
 		if s.cancelDocument != nil {
 			s.cancelDocument()
@@ -503,11 +508,11 @@ func (s *Server) handleRenderResponse(r renderResponse) {
 	if r.err == nil {
 		if !r.proof.stateValid(r.ctx, s.buffers, s.roots, s.override, s.ws.renderEvents(s.roots), s.diskGen) {
 			r.err = fmt.Errorf("render inputs changed while running; request a fresh render action")
-		} else if !r.diskValidated || r.validatedEditGen != s.editGeneration {
+		} else if !r.diskValidated || r.validatedRenderGen != s.renderGeneration {
 			if r.revalidations >= 2 {
 				r.err = fmt.Errorf("render inputs changed while running; request a fresh render action")
 			} else {
-				curBuffers, curEditGen := maps.Clone(s.buffers), s.editGeneration
+				curBuffers, curRenderGen := maps.Clone(s.buffers), s.renderGeneration
 				next := r
 				next.revalidations++
 				go func() {
@@ -515,7 +520,7 @@ func (s *Server) handleRenderResponse(r renderResponse) {
 						next.err = fmt.Errorf("render inputs changed while running; request a fresh render action")
 					} else {
 						next.diskValidated = true
-						next.validatedEditGen = curEditGen
+						next.validatedRenderGen = curRenderGen
 					}
 					sendOrDone(s.rendered, next, s.done)
 				}()
@@ -991,6 +996,9 @@ func (s *Server) handleFilesChanged(m message) {
 	}
 	for r := range changedRoots {
 		s.diskGen[r]++
+	}
+	if len(changedRoots) > 0 {
+		s.renderGeneration++
 	}
 	s.launch(false)
 }

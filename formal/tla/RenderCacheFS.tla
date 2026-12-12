@@ -1,30 +1,42 @@
 --------------------------- MODULE RenderCacheFS ----------------------------
 (*
- * Faithful syscall-grain TLA+ model of FIXED internal/rendercache/cache.go:
- *   - Create -> Write -> Seal, OR Abort (marks Removing=TRUE BEFORE unlinking)
- *   - inspect (accepts sealed entries, interrupted Removing=TRUE entries,
- *     valid .write-<nonce> crash remnants matching expected removing manifest
- *     prefix, and empty markerless chart-<nonce> directories; strictly rejects
- *     live unsealed entries, tampered files, or foreign/unowned files)
- *   - Remove (split writeMarkerForRemove into CreateWriteTemp + RenameWriteTemp
- *     with crash points after CreateWriteTemp, after RemoveGen, and after
- *     RemoveMarker!)
+ * Faithful syscall-grain TLA+ model of internal/rendercache/cache.go:
+ *   - Staged Create(): Mkdir(.creating-<nonce>) -> write unsealed manifest ->
+ *     atomic Rename(.creating-<nonce>, chart-<nonce>) (active Create NEVER
+ *     exposes an empty markerless chart-<nonce> directory).
+ *   - Write("generated.yaml") -> split Seal() (.write-* create/finish + Rename
+ *     + crash point) OR split Abort() (.write-* Removing=TRUE create/finish +
+ *     Rename + unlink + crash points).
+ *   - inspect(): strict manifest-backed ownership (NEVER accepts empty
+ *     markerless chart-<32hex> directories; accepts sealed entries, on-disk
+ *     Removing=TRUE entries, and unsealed entries with a complete identity-
+ *     matching Removing=TRUE or Sealed=TRUE .write-<nonce> temp file; fails
+ *     closed on empty/partial .write-* over an unsealed entry to preserve
+ *     ZeroUnsealedDeletion).
+ *   - Remove(): split writeMarkerForRemove (CreateWriteTemp + FinishWriteTemp +
+ *     RenameWriteTemp) with crash points and same-UID adversary actions
+ *     (including AdvCreateExternalEmptyDir!).
  *
- * @go: internal/rendercache/cache.go:227-890
+ * @go: internal/rendercache/cache.go:234-1058
  *
- * Honest POSIX kernel boundary under AllowSameUIDSwap = TRUE:
- *   - Any same-UID swap occurring BEFORE verifyFile / checkPlace is caught
- *     deterministically and refused (ZeroUnownedDeletionBeforeVerify).
- *   - POSIX unlinkat has no atomic unlink-if-same-inode syscall, so a same-UID
- *     swap strictly inside the verifyFile -> Remove kernel window is tracked
- *     honestly in posixUnlinkToctou rather than masked by disabling the attacker!
+ * Honest POSIX / fail-closed boundaries (explicitly tracked, never hidden):
+ *   - posixUnlinkToctou: same-UID swap strictly inside the verifyFile -> unlinkat
+ *     kernel window.
+ *   - partialUnsealedTempCrash: crash while writing 0-byte/partial .write-* over
+ *     an unsealed entry (indistinguishable from live Store.Write overwrite; fails
+ *     closed to preserve ZeroUnsealedDeletion).
+ *   - emptyDirAfterMarkerCrash: crash in the 1-syscall window between
+ *     unlink(cache-manifest.json) and rmdir(chart-<nonce>) (no manifest proof
+ *     remains; inspect/List/Remove fail closed to prevent deleting external empty
+ *     chart-<32hex> directories).
  *)
 EXTENDS Naturals, FiniteSets, FilesystemModel
 
 CONSTANTS
-    MaxInodeId,       \* e.g. 9
-    AllowSameUIDSwap  \* BOOLEAN: TRUE in CI to actively exercise swap adversary!
+    MaxInodeId,       \* e.g. 10
+    AllowSameUIDSwap  \* BOOLEAN: TRUE in CI to actively exercise swap adversary
 
+StageDirName == ".creating-1"
 EntryName    == "chart-1"
 GenName      == "generated.yaml"
 MarkerFile   == "cache-manifest.json"
@@ -35,7 +47,7 @@ ForeignFile  == "user.txt"
 BaseDirInode == 1
 UserInode    == 2
 
-Names == {EntryName, GenName, MarkerFile, WTempFile, RTempFile, RTempFile2, ForeignFile}
+Names == {StageDirName, EntryName, GenName, MarkerFile, WTempFile, RTempFile, RTempFile2, ForeignFile}
 
 VARIABLES
     inodes,
@@ -44,8 +56,8 @@ VARIABLES
     advUsed,
     tampered,
 
-    \* Writer process (Create -> Write -> Seal OR Abort)
-    wPC,            \* "Idle" | "Created" | "WroteGen" | "Sealed" | "AbortTemp" | "AbortMarked" | "AbortRemovedGen" | "AbortRemovedMarker" | "Aborted" | "Failed"
+    \* Writer process (CreateStage -> WriteStageMarker -> PublishDir -> WriteGen -> SealTemp/Sealed OR Abort*)
+    wPC,
     wDirInode,
     wGenInode,
     wGenHash,
@@ -53,7 +65,7 @@ VARIABLES
     wMarkerHash,
     wTempInode,
 
-    \* Remover process (Inspect -> CreateWriteTemp -> RenameWriteTemp -> VerifyTemp -> RemoveTemp -> VerifyGen -> RemoveGen -> VerifyMarker -> RemoveMarker -> CheckEmpty -> RemoveDir)
+    \* Remover process (Inspect -> CreateWriteTemp -> FinishWriteTemp -> RenameWriteTemp -> VerifyTemp -> RemoveTemp -> VerifyGen -> RemoveGen -> VerifyMarker -> RemoveMarker -> CheckEmpty -> RemoveDir)
     rPC,
     rDirInode,
     rGenInode,
@@ -62,18 +74,21 @@ VARIABLES
     rTempHash,
     rMarkerInode,
     rMarkerHash,
-    rEmptyMode,
+    rRecoverSealed,   \* TRUE if inspect recovered a Store.Seal() pre-rename Sealed=TRUE .write-* temp
 
-    \* Safety violation & boundary latches
+    \* Safety violation latches & honest boundary trackers
     deletedUnownedBeforeVerify,
     posixUnlinkToctou,
     deletedUnsealed,
-    orphanedCorrupt
+    orphanedCorrupt,
+    partialUnsealedTempCrash,
+    emptyDirAfterMarkerCrash
 
 vars == <<inodes, nextInode, crashUsed, advUsed, tampered,
           wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-          rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-          deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+          rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+          deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+          partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 EmptyDirContent == [n \in Names |-> 0]
 DeadInode == [kind |-> KindFile, owned |-> FALSE, content |-> "none", dirMap |-> EmptyDirContent, alive |-> FALSE]
@@ -104,21 +119,23 @@ Init ==
     /\ rTempHash = "none"
     /\ rMarkerInode = 0
     /\ rMarkerHash = "none"
-    /\ rEmptyMode = FALSE
+    /\ rRecoverSealed = FALSE
     /\ deletedUnownedBeforeVerify = FALSE
     /\ posixUnlinkToctou = FALSE
     /\ deletedUnsealed = FALSE
     /\ orphanedCorrupt = FALSE
+    /\ partialUnsealedTempCrash = FALSE
+    /\ emptyDirAfterMarkerCrash = FALSE
 
-ValidTempForMarker(inTbl, tId, mContent) ==
+ValidTempForExpected(inTbl, tId, expPrefixTag, allowExactSealed) ==
     \/ tId = 0
     \/ /\ IsRegularFile(inTbl, tId)
-       /\ \/ (mContent \in {"sealed:h0", "removing:h0"} /\ inTbl[tId].content \in {"tmp:empty", "tmp:partial", "removing:h0"})
-          \/ (mContent = "abort_removing:h0" /\ inTbl[tId].content \in {"tmp:empty", "tmp:partial", "abort_removing:h0"})
-          \/ (mContent = "unsealed" /\ inTbl[tId].content \in {"tmp:empty", "tmp:partial", "abort_removing:h0"})
+       /\ \/ inTbl[tId].content \in {"tmp:empty", "tmp:partial", expPrefixTag}
+          \/ (allowExactSealed /\ inTbl[tId].content = "sealed:h0")
 
-\* Predicate: would a fresh inspect() + Remove() accept and clean up EntryName right now?
-\* Matches fixed internal/rendercache/cache.go:inspect()!
+\* Predicate: would a fresh inspect() + Remove() accept EntryName right now?
+\* Strictly matches fixed internal/rendercache/cache.go:inspect()!
+\* NOTE: Empty markerless chart-<nonce> is NEVER accepted!
 InspectWouldAccept(inTbl) ==
     LET dId == RootLookup(inTbl, BaseDirInode, EntryName)
     IN /\ IsPlainDir(inTbl, dId)
@@ -129,58 +146,116 @@ InspectWouldAccept(inTbl) ==
               rt2Id == RootLookup(inTbl, dId, RTempFile2)
               fId   == RootLookup(inTbl, dId, ForeignFile)
           IN /\ fId = 0
-             /\ \/ \* Case 1: empty markerless chart-<nonce> directory (Defect 3c recovery)
-                   (mId = 0 /\ gId = 0 /\ wtId = 0 /\ rt1Id = 0 /\ rt2Id = 0)
-                \/ \* Case 2: normal sealed entry (with optional valid removing .write-<nonce> prefix, Defect 3a)
-                   /\ IsRegularFile(inTbl, mId)
+             /\ IsRegularFile(inTbl, mId)
+             /\ \/ \* Case 1: normal sealed entry (with optional valid removing .write-* prefix)
                    /\ inTbl[mId].content = "sealed:h0"
                    /\ IsRegularFile(inTbl, gId) /\ inTbl[gId].content = "h0"
-                   /\ ValidTempForMarker(inTbl, wtId, "sealed:h0")
-                   /\ ValidTempForMarker(inTbl, rt1Id, "sealed:h0")
-                   /\ ValidTempForMarker(inTbl, rt2Id, "sealed:h0")
-                \/ \* Case 3: Removing=TRUE entry (sealed or aborted unsealed, Defect 3b), missing gen allowed
-                   /\ IsRegularFile(inTbl, mId)
+                   /\ ValidTempForExpected(inTbl, wtId, "removing:h0", FALSE)
+                   /\ ValidTempForExpected(inTbl, rt1Id, "removing:h0", FALSE)
+                   /\ ValidTempForExpected(inTbl, rt2Id, "removing:h0", FALSE)
+                \/ \* Case 2: on-disk Removing=TRUE entry (sealed or aborted), missing gen allowed;
+                   \* for sealed removing:h0, a leftover complete sealed:h0 .write-* from Seal crash
+                   \* before RemoverRemoveTemp is also valid!
                    /\ inTbl[mId].content \in {"removing:h0", "abort_removing:h0"}
                    /\ (gId = 0 \/ (IsRegularFile(inTbl, gId) /\ inTbl[gId].content = "h0"))
-                   /\ ValidTempForMarker(inTbl, wtId, inTbl[mId].content)
-                   /\ ValidTempForMarker(inTbl, rt1Id, inTbl[mId].content)
-                   /\ ValidTempForMarker(inTbl, rt2Id, inTbl[mId].content)
-                \/ \* Case 4: Unsealed marker with complete abort_removing:h0 temp file (pre-rename Abort crash)
-                   /\ IsRegularFile(inTbl, mId)
+                   /\ ValidTempForExpected(inTbl, wtId, inTbl[mId].content, inTbl[mId].content = "removing:h0")
+                   /\ ValidTempForExpected(inTbl, rt1Id, inTbl[mId].content, FALSE)
+                   /\ ValidTempForExpected(inTbl, rt2Id, inTbl[mId].content, FALSE)
+                \/ \* Case 3: unsealed marker + complete abort_removing:h0 temp (pre-rename Abort crash); gen must still exist
                    /\ inTbl[mId].content = "unsealed"
                    /\ IsRegularFile(inTbl, wtId) /\ inTbl[wtId].content = "abort_removing:h0"
-                   /\ ValidTempForMarker(inTbl, rt1Id, "unsealed")
-                   /\ ValidTempForMarker(inTbl, rt2Id, "unsealed")
-                   /\ (gId = 0 \/ (IsRegularFile(inTbl, gId) /\ inTbl[gId].content = "h0"))
+                   /\ IsRegularFile(inTbl, gId) /\ inTbl[gId].content = "h0"
+                   /\ ValidTempForExpected(inTbl, rt1Id, "abort_removing:h0", FALSE)
+                   /\ ValidTempForExpected(inTbl, rt2Id, "abort_removing:h0", FALSE)
+                \/ \* Case 4: unsealed marker + complete sealed:h0 temp (pre-rename Seal crash); gen must still exist
+                   /\ inTbl[mId].content = "unsealed"
+                   /\ IsRegularFile(inTbl, wtId) /\ inTbl[wtId].content = "sealed:h0"
+                   /\ IsRegularFile(inTbl, gId) /\ inTbl[gId].content = "h0"
+                   /\ ValidTempForExpected(inTbl, rt1Id, "removing:h0", TRUE)
+                   /\ ValidTempForExpected(inTbl, rt2Id, "removing:h0", TRUE)
 
------------------------------------------------------------------------------
 DirExistsAndUnrecoverable(inTbl) ==
     (RootLookup(inTbl, BaseDirInode, EntryName) # 0) /\ ~InspectWouldAccept(inTbl)
 
-\* Writer Actions: Create -> Write("generated.yaml") -> Seal OR Abort
+-----------------------------------------------------------------------------
+\* Writer Actions: Staged Create -> WriteGen -> Split Seal OR Split Abort
 
-WriterCreate ==
+\* Step C1: Create private staging directory .creating-1 (NOT chart-1!)
+WriterCreateStage ==
     /\ wPC = "Idle"
-    /\ nextInode + 1 <= MaxInodeId
-    /\ RootLookup(inodes, BaseDirInode, EntryName) = 0
-    /\ LET dirId == nextInode
-           mId   == nextInode + 1
-           newDir == [kind |-> KindDir, owned |-> TRUE, content |-> "chart",
-                      dirMap |-> [EmptyDirContent EXCEPT ![MarkerFile] = mId], alive |-> TRUE]
-           newM   == [kind |-> KindFile, owned |-> TRUE, content |-> "unsealed",
+    /\ nextInode <= MaxInodeId
+    /\ RootLookup(inodes, BaseDirInode, StageDirName) = 0
+    /\ LET dirId  == nextInode
+           newDir == [kind |-> KindDir, owned |-> TRUE, content |-> "creating",
                       dirMap |-> EmptyDirContent, alive |-> TRUE]
        IN /\ inodes' = [inodes EXCEPT
-                            ![BaseDirInode].dirMap[EntryName] = dirId,
-                            ![dirId] = newDir,
-                            ![mId]   = newM]
-          /\ nextInode'    = nextInode + 2
-          /\ wPC'          = "Created"
-          /\ wDirInode'    = dirId
-          /\ wMarkerInode' = mId
-          /\ wMarkerHash'  = "unsealed"
-    /\ UNCHANGED <<crashUsed, advUsed, tampered, wGenInode, wGenHash, wTempInode,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                            ![BaseDirInode].dirMap[StageDirName] = dirId,
+                            ![dirId] = newDir]
+          /\ nextInode' = nextInode + 1
+          /\ wPC'       = "CreatingDir"
+          /\ wDirInode' = dirId
+    /\ UNCHANGED <<crashUsed, advUsed, tampered, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
+
+\* Step C2: Write unsealed cache-manifest.json inside .creating-1 (with final Directory & DirectoryIdentity)
+WriterWriteStageMarker ==
+    /\ wPC = "CreatingDir"
+    /\ nextInode <= MaxInodeId
+    /\ IF RootLookup(inodes, BaseDirInode, StageDirName) # wDirInode
+          \/ RootLookup(inodes, wDirInode, MarkerFile) # 0
+       THEN
+           /\ wPC' = "Failed"
+           /\ UNCHANGED <<inodes, nextInode, wMarkerInode, wMarkerHash>>
+       ELSE
+           LET mId  == nextInode
+               newM == [kind |-> KindFile, owned |-> TRUE, content |-> "unsealed",
+                        dirMap |-> EmptyDirContent, alive |-> TRUE]
+           IN /\ inodes' = [inodes EXCEPT
+                                ![wDirInode].dirMap[MarkerFile] = mId,
+                                ![mId] = newM]
+              /\ nextInode'    = nextInode + 1
+              /\ wPC'          = "CreatingMarker"
+              /\ wMarkerInode' = mId
+              /\ wMarkerHash'  = "unsealed"
+    /\ UNCHANGED <<crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash, wTempInode,
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
+
+\* Step C3: Atomically Rename .creating-1 -> chart-1 (only if chart-1 does not exist)
+WriterPublishDir ==
+    /\ wPC = "CreatingMarker"
+    /\ LET curStage == RootLookup(inodes, BaseDirInode, StageDirName)
+           curEntry == RootLookup(inodes, BaseDirInode, EntryName)
+           curM     == RootLookup(inodes, wDirInode, MarkerFile)
+           ok       == curStage = wDirInode /\ curEntry = 0
+                       /\ curM = wMarkerInode /\ IsRegularFile(inodes, curM) /\ inodes[curM].content = "unsealed"
+       IN IF ~ok THEN
+              /\ wPC' = "Failed"
+              /\ UNCHANGED inodes
+          ELSE
+              /\ inodes' = [inodes EXCEPT
+                                ![BaseDirInode].dirMap[EntryName]    = wDirInode,
+                                ![BaseDirInode].dirMap[StageDirName] = 0,
+                                ![wDirInode].content                 = "chart"]
+              /\ wPC'    = "Created"
+    /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
+
+\* Crash during Create() staging (before atomic rename to chart-1; EntryName is never published!)
+WriterCreateCrash ==
+    /\ ~crashUsed
+    /\ wPC \in {"CreatingDir", "CreatingMarker"}
+    /\ crashUsed' = TRUE
+    /\ wPC'       = "Failed"
+    /\ UNCHANGED <<inodes, nextInode, advUsed, tampered, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 WriterWriteGen ==
     /\ wPC = "Created"
@@ -202,11 +277,14 @@ WriterWriteGen ==
               /\ wGenInode' = gId
               /\ wGenHash'  = "h0"
     /\ UNCHANGED <<crashUsed, advUsed, tampered, wDirInode, wMarkerInode, wMarkerHash, wTempInode,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-WriterSeal ==
+\* Split Store.Seal(): Step S1 create .write-w with empty/partial/complete sealed:h0 manifest
+WriterSealCreateTemp(tContent) ==
     /\ wPC = "WroteGen"
+    /\ tContent \in {"tmp:empty", "tmp:partial", "sealed:h0"}
     /\ nextInode <= MaxInodeId
     /\ LET curDir == RootLookup(inodes, BaseDirInode, EntryName)
            curGen == RootLookup(inodes, wDirInode, GenName)
@@ -214,28 +292,88 @@ WriterSeal ==
            ok     == /\ curDir = wDirInode
                      /\ curGen = wGenInode /\ IsRegularFile(inodes, curGen) /\ inodes[curGen].content = wGenHash
                      /\ curM = wMarkerInode /\ IsRegularFile(inodes, curM) /\ inodes[curM].content = wMarkerHash
+                     /\ RootLookup(inodes, wDirInode, WTempFile) = 0
        IN IF ~ok THEN
               /\ wPC' = "Failed"
-              /\ UNCHANGED <<inodes, nextInode, wMarkerInode, wMarkerHash>>
+              /\ UNCHANGED <<inodes, nextInode, wTempInode>>
           ELSE
-              LET m2Id == nextInode
-                  newM2 == [kind |-> KindFile, owned |-> TRUE, content |-> "sealed:h0",
-                            dirMap |-> EmptyDirContent, alive |-> TRUE]
+              LET tId  == nextInode
+                  newT == [kind |-> KindFile, owned |-> TRUE, content |-> tContent,
+                           dirMap |-> EmptyDirContent, alive |-> TRUE]
               IN /\ inodes' = [inodes EXCEPT
-                                   ![wDirInode].dirMap[MarkerFile] = m2Id,
-                                   ![m2Id] = newM2]
-                 /\ nextInode'    = nextInode + 1
-                 /\ wPC'          = "Sealed"
-                 /\ wMarkerInode' = m2Id
-                 /\ wMarkerHash'  = "sealed:h0"
-    /\ UNCHANGED <<crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash, wTempInode,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                                   ![wDirInode].dirMap[WTempFile] = tId,
+                                   ![tId] = newT]
+                 /\ nextInode'  = nextInode + 1
+                 /\ wTempInode' = tId
+                 /\ wPC'        = "SealTemp"
+    /\ UNCHANGED <<crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash,
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* FIXED Store.Abort() (Defect 3b):
-\*   Step A1: Create .write-1 with Removing=TRUE manifest ("abort_removing:h0") BEFORE unlinking!
-WriterAbortCreateTemp ==
+\* Step S1b: Finish writing partial/empty .write-w to complete "sealed:h0"
+WriterSealFinishTemp ==
+    /\ wPC = "SealTemp"
+    /\ inodes[wTempInode].content \in {"tmp:empty", "tmp:partial"}
+    /\ LET curDir == RootLookup(inodes, BaseDirInode, EntryName)
+           curT   == RootLookup(inodes, wDirInode, WTempFile)
+           ok     == curDir = wDirInode /\ curT = wTempInode /\ IsRegularFile(inodes, curT)
+       IN IF ~ok THEN
+              /\ wPC' = "Failed"
+              /\ UNCHANGED inodes
+          ELSE
+              /\ inodes' = [inodes EXCEPT ![wTempInode].content = "sealed:h0"]
+              /\ UNCHANGED wPC
+    /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
+
+\* Step S2: Atomically Rename .write-w ("sealed:h0") -> cache-manifest.json
+WriterSealRenameTemp ==
+    /\ wPC = "SealTemp"
+    /\ inodes[wTempInode].content = "sealed:h0"
+    /\ LET curDir == RootLookup(inodes, BaseDirInode, EntryName)
+           curM   == RootLookup(inodes, wDirInode, MarkerFile)
+           curT   == RootLookup(inodes, wDirInode, WTempFile)
+           ok     == /\ curDir = wDirInode
+                     /\ curM = wMarkerInode /\ IsRegularFile(inodes, curM) /\ inodes[curM].content = wMarkerHash
+                     /\ curT = wTempInode /\ IsRegularFile(inodes, curT) /\ inodes[curT].content = "sealed:h0"
+       IN IF ~ok THEN
+              /\ wPC' = "Failed"
+              /\ UNCHANGED <<inodes, wMarkerInode, wMarkerHash, wTempInode>>
+          ELSE
+              /\ inodes' = [inodes EXCEPT
+                                ![wDirInode].dirMap[MarkerFile] = wTempInode,
+                                ![wDirInode].dirMap[WTempFile]  = 0]
+              /\ wMarkerInode' = wTempInode
+              /\ wMarkerHash'  = "sealed:h0"
+              /\ wTempInode'   = 0
+              /\ wPC'          = "Sealed"
+    /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash,
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
+
+\* Crash during Store.Seal() before Rename:
+\* - Complete "sealed:h0" .write-w MUST be recoverable by inspect()/Remove() (checked in orphanedCorrupt!)
+\* - Empty/partial .write-w over unsealed marker fails closed (tracked honestly in partialUnsealedTempCrash).
+WriterSealCrash ==
+    /\ ~crashUsed
+    /\ wPC = "SealTemp"
+    /\ LET isPartial == inodes[wTempInode].content \in {"tmp:empty", "tmp:partial"}
+       IN /\ crashUsed'                = TRUE
+          /\ wPC'                      = "Failed"
+          /\ partialUnsealedTempCrash' = (partialUnsealedTempCrash \/ isPartial)
+          /\ orphanedCorrupt'          = (orphanedCorrupt \/ (~isPartial /\ ~tampered /\ rPC \notin {"RemovedMarker", "CheckedEmpty"} /\ DirExistsAndUnrecoverable(inodes)))
+    /\ UNCHANGED <<inodes, nextInode, advUsed, tampered, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, emptyDirAfterMarkerCrash>>
+
+\* Split Store.Abort(): Step A1 create .write-w with empty/partial/complete abort_removing:h0 manifest
+WriterAbortCreateTemp(tContent) ==
     /\ wPC = "WroteGen"
+    /\ tContent \in {"tmp:empty", "tmp:partial", "abort_removing:h0"}
     /\ nextInode <= MaxInodeId
     /\ LET curDir == RootLookup(inodes, BaseDirInode, EntryName)
            curM   == RootLookup(inodes, wDirInode, MarkerFile)
@@ -246,8 +384,8 @@ WriterAbortCreateTemp ==
               /\ wPC' = "Failed"
               /\ UNCHANGED <<inodes, nextInode, wTempInode>>
           ELSE
-              LET tId == nextInode
-                  newT == [kind |-> KindFile, owned |-> TRUE, content |-> "abort_removing:h0",
+              LET tId  == nextInode
+                  newT == [kind |-> KindFile, owned |-> TRUE, content |-> tContent,
                            dirMap |-> EmptyDirContent, alive |-> TRUE]
               IN /\ inodes' = [inodes EXCEPT
                                    ![wDirInode].dirMap[WTempFile] = tId,
@@ -256,12 +394,30 @@ WriterAbortCreateTemp ==
                  /\ wTempInode' = tId
                  /\ wPC'        = "AbortTemp"
     /\ UNCHANGED <<crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* Step A2: Rename .write-1 -> MarkerFile ("abort_removing:h0")
+WriterAbortFinishTemp ==
+    /\ wPC = "AbortTemp"
+    /\ inodes[wTempInode].content \in {"tmp:empty", "tmp:partial"}
+    /\ LET curDir == RootLookup(inodes, BaseDirInode, EntryName)
+           curT   == RootLookup(inodes, wDirInode, WTempFile)
+           ok     == curDir = wDirInode /\ curT = wTempInode /\ IsRegularFile(inodes, curT)
+       IN IF ~ok THEN
+              /\ wPC' = "Failed"
+              /\ UNCHANGED inodes
+          ELSE
+              /\ inodes' = [inodes EXCEPT ![wTempInode].content = "abort_removing:h0"]
+              /\ UNCHANGED wPC
+    /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
+
 WriterAbortRenameTemp ==
     /\ wPC = "AbortTemp"
+    /\ inodes[wTempInode].content = "abort_removing:h0"
     /\ LET curDir == RootLookup(inodes, BaseDirInode, EntryName)
            curM   == RootLookup(inodes, wDirInode, MarkerFile)
            curT   == RootLookup(inodes, wDirInode, WTempFile)
@@ -278,10 +434,10 @@ WriterAbortRenameTemp ==
               /\ wTempInode'   = 0
               /\ wPC'          = "AbortMarked"
     /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* Step A3: Unlink generated.yaml during Store.Abort()
 WriterAbortRemoveGen ==
     /\ wPC = "AbortMarked"
     /\ LET curDir == RootLookup(inodes, BaseDirInode, EntryName)
@@ -294,10 +450,10 @@ WriterAbortRemoveGen ==
               /\ inodes' = [inodes EXCEPT ![wDirInode].dirMap[GenName] = 0]
               /\ wPC'    = "AbortRemovedGen"
     /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* Step A4: Unlink MarkerFile during Store.Abort() (checks exactNames(nil) BEFORE unlinking marker!)
 WriterAbortRemoveMarker ==
     /\ wPC = "AbortRemovedGen"
     /\ LET curDir == RootLookup(inodes, BaseDirInode, EntryName)
@@ -311,10 +467,10 @@ WriterAbortRemoveMarker ==
               /\ inodes' = [inodes EXCEPT ![wDirInode].dirMap[MarkerFile] = 0]
               /\ wPC'    = "AbortRemovedMarker"
     /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* Step A5: Remove empty entry directory during Store.Abort()
 WriterAbortRemoveDir ==
     /\ wPC = "AbortRemovedMarker"
     /\ LET curDir == RootLookup(inodes, BaseDirInode, EntryName)
@@ -325,73 +481,67 @@ WriterAbortRemoveDir ==
               /\ inodes' = [inodes EXCEPT ![BaseDirInode].dirMap[EntryName] = 0]
               /\ wPC'    = "Aborted"
     /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* Crash at any point during Store.Abort() (before rename, after mark, after gen, or after marker!)
+\* Crash during Store.Abort():
+\* - Complete abort_removing:h0 temp, AbortMarked, AbortRemovedGen -> MUST be recoverable (orphanedCorrupt check!)
+\* - Partial/empty .write-w over unsealed marker -> fails closed (partialUnsealedTempCrash)
+\* - After MarkerFile unlinked (AbortRemovedMarker) -> fails closed (emptyDirAfterMarkerCrash)
 WriterAbortCrash ==
     /\ ~crashUsed
     /\ wPC \in {"AbortTemp", "AbortMarked", "AbortRemovedGen", "AbortRemovedMarker"}
-    /\ crashUsed' = TRUE
-    /\ wPC'       = "Failed"
-    /\ orphanedCorrupt' = (orphanedCorrupt \/ (~tampered /\ DirExistsAndUnrecoverable(inodes)))
+    /\ LET isPartial == (wPC = "AbortTemp") /\ (inodes[wTempInode].content \in {"tmp:empty", "tmp:partial"})
+           isPostM   == (wPC = "AbortRemovedMarker")
+       IN /\ crashUsed'                = TRUE
+          /\ wPC'                      = "Failed"
+          /\ partialUnsealedTempCrash' = (partialUnsealedTempCrash \/ isPartial)
+          /\ emptyDirAfterMarkerCrash' = (emptyDirAfterMarkerCrash \/ isPostM)
+          /\ orphanedCorrupt'          = (orphanedCorrupt \/ (~isPartial /\ ~isPostM /\ ~tampered /\ rPC \notin {"RemovedMarker", "CheckedEmpty"} /\ DirExistsAndUnrecoverable(inodes)))
     /\ UNCHANGED <<inodes, nextInode, advUsed, tampered, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
                    deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed>>
 
 -----------------------------------------------------------------------------
-\* FIXED Remover Actions (cache.go:630-890)
+\* Remover Actions (cache.go:793-1058)
 
 RemoverInspect ==
     /\ rPC = "Idle"
     /\ LET dId == RootLookup(inodes, BaseDirInode, EntryName)
-       IN IF ~IsPlainDir(inodes, dId) THEN
+       IN IF ~IsPlainDir(inodes, dId) \/ ~InspectWouldAccept(inodes) THEN
               /\ rPC' = "Failed"
-              /\ UNCHANGED <<rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode>>
-          ELSE IF ~InspectWouldAccept(inodes) THEN
-              /\ rPC' = "Failed"
-              /\ UNCHANGED <<rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode>>
+              /\ UNCHANGED <<rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed>>
           ELSE
-              LET mId   == RootLookup(inodes, dId, MarkerFile)
-                  gId   == RootLookup(inodes, dId, GenName)
-                  wtId  == RootLookup(inodes, dId, WTempFile)
-                  rt1Id == RootLookup(inodes, dId, RTempFile)
-                  rt2Id == RootLookup(inodes, dId, RTempFile2)
-                  tId   == IF wtId # 0 THEN wtId ELSE IF rt1Id # 0 THEN rt1Id ELSE rt2Id
-              IN IF mId = 0 THEN
-                     \* Empty markerless directory recovery (Defect 3c)
-                     /\ rPC'          = "CheckedEmpty"
-                     /\ rDirInode'    = dId
-                     /\ rGenInode'    = 0
-                     /\ rGenHash'     = "none"
-                     /\ rTempInode'   = 0
-                     /\ rTempHash'    = "none"
-                     /\ rMarkerInode' = 0
-                     /\ rMarkerHash'  = "none"
-                     /\ rEmptyMode'   = TRUE
-                 ELSE
-                     LET mContent  == inodes[mId].content
-                         isRem     == mContent \in {"removing:h0", "abort_removing:h0"}
-                         nextAfterMark == IF tId # 0 THEN "MarkedRemoving"
-                                          ELSE IF gId # 0 THEN "RemovedTemp"
-                                          ELSE "RemovedGen"
-                     IN /\ rPC'          = IF isRem THEN nextAfterMark ELSE "Inspected"
-                        /\ rDirInode'    = dId
-                        /\ rGenInode'    = gId
-                        /\ rGenHash'     = IF gId # 0 THEN "h0" ELSE "none"
-                        /\ rTempInode'   = tId
-                        /\ rTempHash'    = IF tId # 0 THEN inodes[tId].content ELSE "none"
-                        /\ rMarkerInode' = mId
-                        /\ rMarkerHash'  = mContent
-                        /\ rEmptyMode'   = FALSE
+              LET mId      == RootLookup(inodes, dId, MarkerFile)
+                  gId      == RootLookup(inodes, dId, GenName)
+                  wtId     == RootLookup(inodes, dId, WTempFile)
+                  rt1Id    == RootLookup(inodes, dId, RTempFile)
+                  rt2Id    == RootLookup(inodes, dId, RTempFile2)
+                  tId      == IF wtId # 0 THEN wtId ELSE IF rt1Id # 0 THEN rt1Id ELSE rt2Id
+                  mContent == inodes[mId].content
+                  isRem    == mContent \in {"removing:h0", "abort_removing:h0"}
+                  recSeal  == (mContent = "unsealed") /\ (wtId # 0) /\ (inodes[wtId].content = "sealed:h0")
+                  nextAfterMark == IF tId # 0 THEN "MarkedRemoving"
+                                   ELSE IF gId # 0 THEN "RemovedTemp"
+                                   ELSE "RemovedGen"
+              IN /\ rPC'            = IF isRem THEN nextAfterMark ELSE "Inspected"
+                 /\ rDirInode'      = dId
+                 /\ rGenInode'      = gId
+                 /\ rGenHash'       = IF gId # 0 THEN "h0" ELSE "none"
+                 /\ rTempInode'     = tId
+                 /\ rTempHash'      = IF tId # 0 THEN inodes[tId].content ELSE "none"
+                 /\ rMarkerInode'   = mId
+                 /\ rMarkerHash'    = mContent
+                 /\ rRecoverSealed' = recSeal
     /\ UNCHANGED <<inodes, nextInode, crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* Step 2a (SPLIT writeMarkerForRemove): create fresh .write-r* (O_EXCL) with removing manifest prefix
 RemoverCreateWriteTemp(tContent) ==
     /\ rPC = "Inspected"
-    /\ LET fullTag == IF rMarkerHash = "unsealed" THEN "abort_removing:h0" ELSE "removing:h0"
+    /\ LET fullTag == IF rMarkerHash = "unsealed" /\ ~rRecoverSealed THEN "abort_removing:h0" ELSE "removing:h0"
        IN /\ tContent \in {"tmp:empty", "tmp:partial", fullTag}
           /\ nextInode <= MaxInodeId
           /\ LET curDir == RootLookup(inodes, BaseDirInode, EntryName)
@@ -405,7 +555,7 @@ RemoverCreateWriteTemp(tContent) ==
                     /\ rPC' = "Failed"
                     /\ UNCHANGED <<inodes, nextInode, rTempInode, rTempHash>>
                 ELSE
-                    LET tId == nextInode
+                    LET tId  == nextInode
                         newT == [kind |-> KindFile, owned |-> TRUE, content |-> tContent,
                                  dirMap |-> EmptyDirContent, alive |-> TRUE]
                     IN /\ inodes' = [inodes EXCEPT
@@ -417,22 +567,22 @@ RemoverCreateWriteTemp(tContent) ==
                        /\ rPC'        = "CreatedWriteTemp"
     /\ UNCHANGED <<crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rDirInode, rGenInode, rGenHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* Crash between creating .write-r* and Rename (Defect 3a crash point!)
 RemoverCrashAfterWriteTemp ==
     /\ ~crashUsed
     /\ rPC = "CreatedWriteTemp"
     /\ crashUsed'       = TRUE
     /\ rPC'             = "Idle"
-    /\ orphanedCorrupt' = (orphanedCorrupt \/ (~tampered /\ DirExistsAndUnrecoverable(inodes)))
+    /\ orphanedCorrupt' = (orphanedCorrupt \/ (~tampered /\ wPC # "AbortRemovedMarker" /\ DirExistsAndUnrecoverable(inodes)))
     /\ UNCHANGED <<inodes, nextInode, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed>>
+                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* Step 2a2: Finish writing partial/empty .write-r* to full removing tag (if no crash occurred mid-write)
 RemoverFinishWriteTemp ==
     /\ rPC = "CreatedWriteTemp"
     /\ rTempHash \in {"tmp:empty", "tmp:partial"}
@@ -440,7 +590,7 @@ RemoverFinishWriteTemp ==
            rt1Id   == RootLookup(inodes, rDirInode, RTempFile)
            rt2Id   == RootLookup(inodes, rDirInode, RTempFile2)
            curT    == IF rt1Id = rTempInode THEN rt1Id ELSE IF rt2Id = rTempInode THEN rt2Id ELSE 0
-           fullTag == IF rMarkerHash = "unsealed" THEN "abort_removing:h0" ELSE "removing:h0"
+           fullTag == IF rMarkerHash = "unsealed" /\ ~rRecoverSealed THEN "abort_removing:h0" ELSE "removing:h0"
            ok      == curDir = rDirInode /\ curT = rTempInode /\ IsRegularFile(inodes, curT) /\ inodes[curT].content = rTempHash
        IN IF ~ok THEN
               /\ rPC' = "Failed"
@@ -451,10 +601,10 @@ RemoverFinishWriteTemp ==
               /\ UNCHANGED rPC
     /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rTempInode, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rDirInode, rGenInode, rGenHash, rTempInode, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* Step 2b (SPLIT writeMarkerForRemove): Rename .write-r* -> MarkerFile (only once full removing tag written)
 RemoverRenameWriteTemp ==
     /\ rPC = "CreatedWriteTemp"
     /\ rTempHash \in {"removing:h0", "abort_removing:h0"}
@@ -485,10 +635,10 @@ RemoverRenameWriteTemp ==
                                     ELSE "RemovedGen"
     /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rDirInode, rGenInode, rGenHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* Step 3 (if leftover .write-w or .write-r* temp file existed from earlier crash): verify & remove temp
 RemoverVerifyTemp ==
     /\ rPC = "MarkedRemoving"
     /\ LET curDir == RootLookup(inodes, BaseDirInode, EntryName)
@@ -500,8 +650,9 @@ RemoverVerifyTemp ==
        IN rPC' = IF ok THEN "VerifiedTemp" ELSE "Failed"
     /\ UNCHANGED <<inodes, nextInode, crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 RemoverRemoveTemp ==
     /\ rPC = "VerifiedTemp"
@@ -527,8 +678,9 @@ RemoverRemoveTemp ==
                                          ELSE "RemovedGen"
     /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, deletedUnsealed, orphanedCorrupt>>
+                   rDirInode, rGenInode, rGenHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 RemoverVerifyGen ==
     /\ rPC = "RemovedTemp"
@@ -538,37 +690,43 @@ RemoverVerifyGen ==
        IN rPC' = IF ok THEN "VerifiedGen" ELSE "Failed"
     /\ UNCHANGED <<inodes, nextInode, crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 RemoverRemoveGen ==
     /\ rPC = "VerifiedGen"
     /\ LET target == RootLookup(inodes, rDirInode, GenName)
            mId    == RootLookup(inodes, rDirInode, MarkerFile)
-           isLiveUnsealed == mId # 0 /\ inodes[mId].content = "unsealed" /\ RootLookup(inodes, rDirInode, WTempFile) = 0
+           wtId   == RootLookup(inodes, rDirInode, WTempFile)
+           isLiveUnsealed ==
+               /\ mId # 0 /\ inodes[mId].content = "unsealed"
+               /\ (wtId = 0 \/ inodes[wtId].content \notin {"abort_removing:h0", "sealed:h0"})
        IN IF target = 0 THEN
               /\ rPC' = "Failed"
               /\ UNCHANGED <<inodes, deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed>>
           ELSE
-              /\ inodes'            = [inodes EXCEPT ![rDirInode].dirMap[GenName] = 0]
+              /\ inodes'                     = [inodes EXCEPT ![rDirInode].dirMap[GenName] = 0]
               /\ deletedUnownedBeforeVerify' = (deletedUnownedBeforeVerify \/ (~inodes[target].owned /\ target = rGenInode))
-              /\ posixUnlinkToctou' = (posixUnlinkToctou \/ (~inodes[target].owned /\ target # rGenInode))
-              /\ deletedUnsealed'   = (deletedUnsealed \/ isLiveUnsealed)
-              /\ rPC'               = "RemovedGen"
+              /\ posixUnlinkToctou'          = (posixUnlinkToctou \/ (~inodes[target].owned /\ target # rGenInode))
+              /\ deletedUnsealed'            = (deletedUnsealed \/ isLiveUnsealed)
+              /\ rPC'                        = "RemovedGen"
     /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode, orphanedCorrupt>>
+                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   orphanedCorrupt, partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 RemoverCrashAfterGen ==
     /\ ~crashUsed
     /\ rPC = "RemovedGen"
     /\ crashUsed'       = TRUE
     /\ rPC'             = "Idle"
-    /\ orphanedCorrupt' = (orphanedCorrupt \/ (~tampered /\ DirExistsAndUnrecoverable(inodes)))
+    /\ orphanedCorrupt' = (orphanedCorrupt \/ (~tampered /\ wPC # "AbortRemovedMarker" /\ DirExistsAndUnrecoverable(inodes)))
     /\ UNCHANGED <<inodes, nextInode, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed>>
+                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 RemoverVerifyMarker ==
     /\ rPC = "RemovedGen"
@@ -579,8 +737,9 @@ RemoverVerifyMarker ==
        IN rPC' = IF ok THEN "VerifiedMarker" ELSE "Failed"
     /\ UNCHANGED <<inodes, nextInode, crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 RemoverRemoveMarker ==
     /\ rPC = "VerifiedMarker"
@@ -589,26 +748,28 @@ RemoverRemoveMarker ==
               /\ rPC' = "Failed"
               /\ UNCHANGED <<inodes, deletedUnownedBeforeVerify, posixUnlinkToctou>>
           ELSE
-              /\ inodes'            = [inodes EXCEPT ![rDirInode].dirMap[MarkerFile] = 0]
+              /\ inodes'                     = [inodes EXCEPT ![rDirInode].dirMap[MarkerFile] = 0]
               /\ deletedUnownedBeforeVerify' = (deletedUnownedBeforeVerify \/ (~inodes[target].owned /\ target = rMarkerInode))
-              /\ posixUnlinkToctou' = (posixUnlinkToctou \/ (~inodes[target].owned /\ target # rMarkerInode))
-              /\ rPC'               = "RemovedMarker"
+              /\ posixUnlinkToctou'          = (posixUnlinkToctou \/ (~inodes[target].owned /\ target # rMarkerInode))
+              /\ rPC'                        = "RemovedMarker"
     /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnsealed, orphanedCorrupt>>
+                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnsealed, orphanedCorrupt, partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
-\* Crash AFTER deleting cache-manifest.json and BEFORE removing empty entry dir (Defect 3c crash point!)
+\* Honest 1-syscall POSIX boundary: crash after unlinking cache-manifest.json and before rmdir(chart-1).
+\* Because inspect/List/Remove fail closed without manifest proof, the empty dir is NOT auto-deleted.
 RemoverCrashAfterMarker ==
     /\ ~crashUsed
     /\ rPC = "RemovedMarker"
-    /\ crashUsed'       = TRUE
-    /\ rPC'             = "Idle"
-    /\ orphanedCorrupt' = (orphanedCorrupt \/ (~tampered /\ DirExistsAndUnrecoverable(inodes)))
+    /\ crashUsed'                = TRUE
+    /\ rPC'                      = "Idle"
+    /\ emptyDirAfterMarkerCrash' = TRUE
     /\ UNCHANGED <<inodes, nextInode, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed>>
+                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash>>
 
 RemoverCheckEmptyAndClose ==
     /\ rPC = "RemovedMarker"
@@ -616,8 +777,9 @@ RemoverCheckEmptyAndClose ==
        IN rPC' = IF curDir = rDirInode /\ DirIsEmpty(inodes, rDirInode) THEN "CheckedEmpty" ELSE "Failed"
     /\ UNCHANGED <<inodes, nextInode, crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 RemoverRemoveEntryDir ==
     /\ rPC = "CheckedEmpty"
@@ -626,21 +788,41 @@ RemoverRemoveEntryDir ==
               /\ rPC' = "Failed"
               /\ UNCHANGED <<inodes, deletedUnownedBeforeVerify, posixUnlinkToctou>>
           ELSE IF IsPlainDir(inodes, target) /\ ~DirIsEmpty(inodes, target) THEN
-              \* Kernel rmdir atomically refuses non-empty directory (ENOTEMPTY)!
+              \* Kernel rmdir atomically refuses non-empty directory (ENOTEMPTY)
               /\ rPC' = "Failed"
               /\ UNCHANGED <<inodes, deletedUnownedBeforeVerify, posixUnlinkToctou>>
           ELSE
-              /\ inodes'            = [inodes EXCEPT ![BaseDirInode].dirMap[EntryName] = 0]
+              /\ inodes'                     = [inodes EXCEPT ![BaseDirInode].dirMap[EntryName] = 0]
               /\ deletedUnownedBeforeVerify' = (deletedUnownedBeforeVerify \/ (~inodes[target].owned /\ target = rDirInode))
-              /\ posixUnlinkToctou' = (posixUnlinkToctou \/ (~inodes[target].owned /\ target # rDirInode))
-              /\ rPC'               = "Done"
+              /\ posixUnlinkToctou'          = (posixUnlinkToctou \/ (~inodes[target].owned /\ target # rDirInode))
+              /\ rPC'                        = "Done"
     /\ UNCHANGED <<nextInode, crashUsed, advUsed, tampered,
                    wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnsealed, orphanedCorrupt>>
+                   rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnsealed, orphanedCorrupt, partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 -----------------------------------------------------------------------------
 \* Adversary Actions (actively enabled via AllowSameUIDSwap = TRUE!)
+
+\* External unowned empty chart-<32hex> directory created without manifest (Round 2 Defect 2!)
+AdvCreateExternalEmptyDir ==
+    /\ AllowSameUIDSwap
+    /\ ~advUsed
+    /\ nextInode <= MaxInodeId
+    /\ RootLookup(inodes, BaseDirInode, EntryName) = 0
+    /\ LET extId  == nextInode
+           extDir == [kind |-> KindDir, owned |-> FALSE, content |-> "external",
+                      dirMap |-> EmptyDirContent, alive |-> TRUE]
+       IN /\ inodes' = [inodes EXCEPT
+                            ![BaseDirInode].dirMap[EntryName] = extId,
+                            ![extId] = extDir]
+          /\ nextInode' = nextInode + 1
+          /\ advUsed'   = TRUE
+          /\ tampered'  = TRUE
+    /\ UNCHANGED <<crashUsed, wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 AdvSwapGenToUnowned ==
     /\ AllowSameUIDSwap
@@ -652,8 +834,9 @@ AdvSwapGenToUnowned ==
           /\ advUsed'  = TRUE
           /\ tampered' = TRUE
     /\ UNCHANGED <<nextInode, crashUsed, wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 AdvSwapEntryDirToUnowned ==
     /\ AllowSameUIDSwap
@@ -663,8 +846,9 @@ AdvSwapEntryDirToUnowned ==
     /\ advUsed'  = TRUE
     /\ tampered' = TRUE
     /\ UNCHANGED <<nextInode, crashUsed, wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 AdvDropForeignFile ==
     /\ AllowSameUIDSwap
@@ -676,8 +860,9 @@ AdvDropForeignFile ==
           /\ advUsed'  = TRUE
           /\ tampered' = TRUE
     /\ UNCHANGED <<nextInode, crashUsed, wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 AdvTamperMarker ==
     /\ ~advUsed
@@ -688,8 +873,9 @@ AdvTamperMarker ==
           /\ advUsed'  = TRUE
           /\ tampered' = TRUE
     /\ UNCHANGED <<nextInode, crashUsed, wPC, wDirInode, wGenInode, wGenHash, wMarkerInode, wMarkerHash, wTempInode,
-                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rEmptyMode,
-                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt>>
+                   rPC, rDirInode, rGenInode, rGenHash, rTempInode, rTempHash, rMarkerInode, rMarkerHash, rRecoverSealed,
+                   deletedUnownedBeforeVerify, posixUnlinkToctou, deletedUnsealed, orphanedCorrupt,
+                   partialUnsealedTempCrash, emptyDirAfterMarkerCrash>>
 
 DoneStutter ==
     /\ wPC \in {"Sealed", "Aborted", "Failed"}
@@ -697,10 +883,17 @@ DoneStutter ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ WriterCreate
+    \/ WriterCreateStage
+    \/ WriterWriteStageMarker
+    \/ WriterPublishDir
+    \/ WriterCreateCrash
     \/ WriterWriteGen
-    \/ WriterSeal
-    \/ WriterAbortCreateTemp
+    \/ \E tc \in {"tmp:empty", "tmp:partial", "sealed:h0"} : WriterSealCreateTemp(tc)
+    \/ WriterSealFinishTemp
+    \/ WriterSealRenameTemp
+    \/ WriterSealCrash
+    \/ \E tc \in {"tmp:empty", "tmp:partial", "abort_removing:h0"} : WriterAbortCreateTemp(tc)
+    \/ WriterAbortFinishTemp
     \/ WriterAbortRenameTemp
     \/ WriterAbortRemoveGen
     \/ WriterAbortRemoveMarker
@@ -721,6 +914,7 @@ Next ==
     \/ RemoverCrashAfterMarker
     \/ RemoverCheckEmptyAndClose
     \/ RemoverRemoveEntryDir
+    \/ AdvCreateExternalEmptyDir
     \/ AdvSwapGenToUnowned
     \/ AdvSwapEntryDirToUnowned
     \/ AdvDropForeignFile
@@ -730,10 +924,16 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* INVARIANTS
+\* SAFETY INVARIANTS
 
 ZeroUnownedDeletionBeforeVerify == ~deletedUnownedBeforeVerify
-ZeroUnsealedDeletion            == ~deletedUnsealed
-NoOrphanedCorruptEntry          == ~orphanedCorrupt
+
+ZeroUnsealedDeletion ==
+    /\ ~deletedUnsealed
+    /\ (wPC \in {"CreatingDir", "CreatingMarker", "Created", "WroteGen"} =>
+            rPC \notin {"Inspected", "CreatedWriteTemp", "MarkedRemoving", "VerifiedTemp", "RemovedTemp",
+                        "VerifiedGen", "RemovedGen", "VerifiedMarker", "RemovedMarker", "CheckedEmpty", "Done"})
+
+NoOrphanedCorruptEntry == ~orphanedCorrupt
 
 =============================================================================

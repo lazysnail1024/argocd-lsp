@@ -548,13 +548,14 @@ func (s *workspaceIndex) apply(ctx context.Context, roots []string, buffers map[
 		})
 	}
 	s.withLock(func() {
-		open, resolver := map[source.URI]buffer{}, workspace.NewPathResolver()
+		open, resolver, openChanged := map[source.URI]buffer{}, workspace.NewPathResolver(), false
 		for uri, b := range buffers {
 			if path, err := resolver.PathFromURI(uri); err == nil && workspace.Owner(roots, path) != "" {
 				canonical := canonURI(path)
 				b.uri = uri
 				open[canonical] = b
 				if old, existed := s.open[canonical]; !existed || s.files[canonical] == nil || old.revision != b.revision || old.version != b.version || old.unavailable != b.unavailable || old.snapshot.URI() != b.snapshot.URI() {
+					openChanged = true
 					s.enqueue(canonical, true, shared.Current)
 					if root := s.roots[workspace.Owner(roots, path)]; root != nil && root.scanner != nil {
 						_ = root.scanner.Prioritize(filepath.Dir(path))
@@ -564,10 +565,14 @@ func (s *workspaceIndex) apply(ctx context.Context, roots []string, buffers map[
 		}
 		for uri := range s.open {
 			if _, exists := open[uri]; !exists {
+				openChanged = true
 				s.enqueue(uri, true, shared.Related)
 			}
 		}
 		s.open = open
+		if openChanged {
+			s.emitPhaseLocked("applySyncOpen", "")
+		}
 		for spelling := range events.files {
 			path, err := workspace.PathFromURI(spelling)
 			root := s.roots[workspace.Owner(roots, path)]
@@ -780,6 +785,12 @@ func (s *workspaceIndex) emitPhase(step string, uri source.URI) {
 	}
 }
 
+func (s *workspaceIndex) emitPhaseLocked(step string, uri source.URI) {
+	if s.tracePhaseLocked != nil {
+		s.tracePhaseLocked(step, uri)
+	}
+}
+
 func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool, readScope string, releaseReadLocked func(), analyzer *analysis.Analyzer, result *completed) {
 	var old *indexedFile
 	var root *indexedRoot
@@ -968,11 +979,14 @@ func (s *workspaceIndex) process(ctx context.Context, uri source.URI, read bool,
 		ok, cp.bytes = true, retainedFileBytes(&cp)
 		if limited || s.summaryBytes-cur.bytes+cp.bytes > indexSummaryBytes {
 			hadProject := hasProject(cur.summary)
-			cp.summary, cp.schema, cp.err, cp.incomplete = analysis.Summary{}, nil, fmt.Errorf("workspace diagnostics exceed retained budget"), true
-			cp.diagnostics = []analysis.Diagnostic{inputDiagnostic(spelling, cp.err)}
+			overflowErr := fmt.Errorf("workspace diagnostics exceed retained budget")
+			overflowDiag := inputDiagnostic(spelling, overflowErr)
+			cp.summary, cp.err, cp.incomplete = analysis.Summary{}, overflowErr, true
+			cp.schema = []analysis.Diagnostic{overflowDiag}
+			cp.diagnostics = []analysis.Diagnostic{overflowDiag}
 			root.issues[cur.target.Scope] += wt.B2i(!cur.incomplete && cur.err == nil)
 			root.projectGeneration[cur.target.Scope] += uint64(wt.B2i(hadProject))
-			root.finalDomain = true
+			root.finalDomain = root.finalDomain || !cur.incomplete || cur.err == nil || hadProject
 			cp.bytes, diags = retainedFileBytes(&cp), cp.diagnostics
 			s.summaryBytes, s.files[uri] = s.summaryBytes+cp.bytes-cur.bytes, &cp
 			change, _ := s.facts.Remove(uri)
@@ -1028,6 +1042,7 @@ func (s *workspaceIndex) popBatchLocked(ctx context.Context, maxN int) []poppedW
 			root, read, readScope, cp.workRead, s.files[job.URI] = s.roots[file.root], file.workRead, file.target.Scope, false, &cp
 		}
 		batch = append(batch, poppedWork{job: job, root: root, read: read, readScope: readScope})
+		s.emitPhaseLocked("workerPop", job.URI)
 	}
 	return batch
 }
@@ -1148,6 +1163,9 @@ func (s *workspaceIndex) advance(ctx context.Context, epoch uint64, roots []stri
 		})
 	}
 	maxWave := min(runtime.GOMAXPROCS(0), 8)
+	if s.traceMaxWave > 0 {
+		maxWave = min(maxWave, s.traceMaxWave)
+	}
 	for processed := 0; processed < indexBatchFiles && ctx.Err() == nil && (processed == 0 || time.Since(started) < 40*time.Millisecond); {
 		want := min(maxWave, indexBatchFiles-processed)
 		var batch []poppedWork
@@ -1277,11 +1295,13 @@ func (s *workspaceIndex) retryPublications(values []publication, buffers map[str
 
 func (s *workspaceIndex) enqueueReadyDomainLocked() bool {
 	enqueued := false
+	triggered := false
 	for path, root := range s.roots {
 		if root.catalog == nil {
 			continue
 		}
 		if root.discovered && root.readPending == 0 && root.finalDomain {
+			triggered = true
 			root.finalDomain = false
 			for uri, file := range s.files {
 				_, opened := s.open[uri]
@@ -1295,6 +1315,7 @@ func (s *workspaceIndex) enqueueReadyDomainLocked() bool {
 			file := s.files[uri]
 			ready := file != nil && root.scopeReads[file.target.Scope] == 0 && root.scopeReads[""] == 0
 			if file == nil || ready {
+				triggered = true
 				delete(root.deferredDomain, uri)
 			}
 			if ready {
@@ -1302,6 +1323,9 @@ func (s *workspaceIndex) enqueueReadyDomainLocked() bool {
 				enqueued = true
 			}
 		}
+	}
+	if triggered {
+		s.emitPhaseLocked("enqueueReadyDomain", "")
 	}
 	return enqueued
 }

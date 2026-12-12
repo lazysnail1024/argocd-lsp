@@ -27,7 +27,7 @@ func (s *Server) handleRenderCommand(m message) *rpcErr {
 	ctx, stop := context.WithTimeout(context.Background(), 30*time.Second)
 	s.requests[string(m.ID)] = pendingQuery{ctx: ctx, stop: stop}
 	s.renderBusy = true
-	copied, selRoots, target, rEvents, diskGen, startEditGen := maps.Clone(s.buffers), slices.Clone(s.roots), s.override, s.ws.renderEvents(s.roots), maps.Clone(s.diskGen), s.editGeneration
+	copied, selRoots, target, rEvents, diskGen, startRenderGen := maps.Clone(s.buffers), slices.Clone(s.roots), s.override, s.ws.renderEvents(s.roots), maps.Clone(s.diskGen), s.renderGeneration
 	go func() {
 		var res RenderResult
 		var proof *renderProof
@@ -56,13 +56,13 @@ func (s *Server) handleRenderCommand(m message) *rpcErr {
 			}
 		}
 		sendOrDone(s.rendered, renderResponse{
-			ctx:              ctx,
-			id:               m.ID,
-			result:           res,
-			proof:            proof,
-			err:              err,
-			diskValidated:    diskValidated,
-			validatedEditGen: startEditGen,
+			ctx:                ctx,
+			id:                 m.ID,
+			result:             res,
+			proof:              proof,
+			err:                err,
+			diskValidated:      diskValidated,
+			validatedRenderGen: startRenderGen,
 		}, s.done)
 	}()
 	return nil

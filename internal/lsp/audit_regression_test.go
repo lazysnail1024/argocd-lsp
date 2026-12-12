@@ -542,3 +542,246 @@ func TestAuditBonusNoGhostDiagnosticAfterRootRemoval(t *testing.T) {
 		t.Fatalf("ghost diagnostic retained in s.published for unowned open buffer %s after root removal", uri)
 	}
 }
+
+// TestRound2Defect1Phase3OverflowPreservedAndTerminates reproduces Round 2 Defect 1:
+// (a) Phase 3 budget overflow cleared cp.schema = nil, so the follow-up read=false
+//     domain pass triggered by enqueueReadyDomainLocked() wiped the overflow error
+//     diagnostic back to [] via s.domain() returning file.schema.
+// (b) Unconditional root.finalDomain = true on Phase 3 overflow caused advance() to
+//     livelock when summaryBytes remained above indexSummaryBytes.
+func TestRound2Defect1Phase3OverflowPreservedAndTerminates(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("OverflowDiagnosticPreservedThroughAdvance", func(t *testing.T) {
+		root := t.TempDir()
+		realRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfgText := "schemaVersion: 2\ncontrolPlaneNamespace: argocd\nreferencePolicy: closed\n"
+		projPath := filepath.Join(realRoot, "proj.yaml")
+		appPath := filepath.Join(realRoot, "app.yaml")
+		if err := os.WriteFile(filepath.Join(realRoot, ".argocd-ls.yaml"), []byte(cfgText), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(projPath, []byte(buildProjHeavyYAML()), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(appPath, []byte(traceAppRefP1YAML), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		ws := newWorkspaceIndex()
+		defer ws.close()
+
+		projURI := canonURI(projPath)
+		projSpelling := workspace.FileURI(projPath)
+		events := workspaceEvents{files: map[string]bool{}, reset: map[string]bool{}, reconcile: map[string]bool{}}
+		var lastPub *publication
+		converged := false
+		for i := 0; i < 20; i++ {
+			res := ws.advance(ctx, 1, []string{realRoot}, map[string]buffer{}, "", events)
+			events = workspaceEvents{files: map[string]bool{}, reset: map[string]bool{}, reconcile: map[string]bool{}}
+			for _, p := range res.publications {
+				if p.uri == projSpelling {
+					cp := p
+					lastPub = &cp
+				}
+			}
+			if !res.more {
+				converged = true
+				break
+			}
+		}
+		if !converged {
+			t.Fatalf("Round 2 Defect 1 regression: ws.advance() livelocked after Phase 3 overflow")
+		}
+		if lastPub == nil || len(lastPub.diagnostics) == 0 {
+			t.Fatalf("Round 2 Defect 1 regression: final published diagnostics for overflowed file were wiped to empty: %+v", lastPub)
+		}
+		if !strings.Contains(lastPub.diagnostics[0].Message, "workspace diagnostics exceed retained budget") {
+			t.Fatalf("expected retained-budget overflow diagnostic, got %+v", lastPub.diagnostics)
+		}
+		ws.withRLock(func() {
+			f := ws.files[projURI]
+			if f == nil || f.err == nil || !f.incomplete {
+				t.Fatalf("expected overflowed file error/incomplete state, got %+v", f)
+			}
+			if len(f.schema) == 0 || len(f.diagnostics) == 0 {
+				t.Fatalf("Round 2 Defect 1 regression: retained schema/diagnostics wiped: schema=%d diagnostics=%d", len(f.schema), len(f.diagnostics))
+			}
+		})
+	})
+
+	t.Run("PersistentSummaryBudgetOverflowDoesNotLivelockAdvance", func(t *testing.T) {
+		root := t.TempDir()
+		realRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfgText := "schemaVersion: 2\ncontrolPlaneNamespace: argocd\nreferencePolicy: closed\n"
+		projPath := filepath.Join(realRoot, "proj.yaml")
+		appPath := filepath.Join(realRoot, "app.yaml")
+		if err := os.WriteFile(filepath.Join(realRoot, ".argocd-ls.yaml"), []byte(cfgText), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(projPath, []byte(traceProjYAML), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(appPath, []byte(traceAppRefP1YAML), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		ws := newWorkspaceIndex()
+		defer ws.close()
+
+		events := workspaceEvents{files: map[string]bool{}, reset: map[string]bool{}, reconcile: map[string]bool{}}
+		for i := 0; i < 10; i++ {
+			res := ws.advance(ctx, 1, []string{realRoot}, map[string]buffer{}, "", events)
+			events = workspaceEvents{files: map[string]bool{}, reset: map[string]bool{}, reconcile: map[string]bool{}}
+			if !res.more {
+				break
+			}
+		}
+
+		projURI := canonURI(projPath)
+		projSpelling := workspace.FileURI(projPath)
+		ws.withLock(func() {
+			// Force persistent retained-budget overflow across both files.
+			ws.summaryBytes = indexSummaryBytes + 1024*1024
+			ws.enqueue(projURI, false, shared.Related)
+		})
+
+		var lastPub *publication
+		converged := false
+		for i := 0; i < 20; i++ {
+			res := ws.advance(ctx, 1, []string{realRoot}, map[string]buffer{}, "", workspaceEvents{
+				files: map[string]bool{}, reset: map[string]bool{}, reconcile: map[string]bool{},
+			})
+			for _, p := range res.publications {
+				if p.uri == projSpelling {
+					cp := p
+					lastPub = &cp
+				}
+			}
+			if !res.more {
+				converged = true
+				break
+			}
+		}
+		if !converged {
+			t.Fatalf("Round 2 Defect 1 regression: ws.advance() livelocked under persistent summaryBytes overflow")
+		}
+		if lastPub == nil || len(lastPub.diagnostics) == 0 {
+			t.Fatalf("Round 2 Defect 1 regression: overflow diagnostic lost under persistent budget pressure: %+v", lastPub)
+		}
+		ws.withRLock(func() {
+			if ws.roots[realRoot].finalDomain {
+				t.Fatalf("expected root.finalDomain == false after convergence")
+			}
+			f := ws.files[projURI]
+			if f == nil || len(f.schema) == 0 || len(f.diagnostics) == 0 {
+				t.Fatalf("expected retained overflow schema/diagnostics on %s, got %+v", projURI, f)
+			}
+		})
+	})
+}
+
+// TestRound2Defect3UnrelatedIndexWavesDoNotKillValidRender reproduces Round 2 Defect 3:
+// handleAnalysisResult incremented s.editGeneration on every workspace wave with !res.unchIn,
+// even when indexed files were completely unrelated to the render chart. Multiple background
+// waves during render execution exhausted the revalidations >= 2 cap and falsely rejected
+// a valid render.
+func TestRound2Defect3UnrelatedIndexWavesDoNotKillValidRender(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chartDir := filepath.Join(realRoot, "charts", "demo")
+	tplDir := filepath.Join(chartDir, "templates")
+	if err := os.MkdirAll(tplDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: demo\nversion: 0.1.0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chartDir, "values.yaml"), []byte("project: team\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	tplFile := filepath.Join(tplDir, "app.yaml")
+	tplText := "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: {{ .Release.Name }}\n"
+	if err := os.WriteFile(tplFile, []byte(tplText), 0644); err != nil {
+		t.Fatal(err)
+	}
+	tplURI := workspace.FileURI(tplFile)
+
+	rendererEntered := make(chan struct{})
+	releaseRenderer := make(chan struct{})
+	var out, errOut bytes.Buffer
+	srv := NewServer(bytes.NewReader(nil), &out, &errOut, Options{
+		Renderer: func(ctx context.Context, req workspace.RenderRequest) (RenderResult, error) {
+			close(rendererEntered)
+			<-releaseRenderer
+			return RenderResult{Output: tplFile, Message: "valid-render-ok"}, nil
+		},
+	})
+	defer srv.Close()
+	srv.initialized = true
+	srv.roots = []string{realRoot}
+	srv.diskGen[realRoot] = 1
+
+	snap, err := srv.acceptBuffer(tplURI, tplText, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.buffers[tplURI] = buffer{uri: tplURI, path: tplFile, snapshot: snap, version: 1, revision: snap.Revision()}
+	req, err := resolveRender(ctx, tplURI, "", srv.buffers, srv.roots, srv.override)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arg := renderArgument{
+		URI:         tplURI,
+		Version:     1,
+		Revision:    uint64(snap.Revision()),
+		RootEvent:   srv.ws.renderEvents(srv.roots)[realRoot],
+		Fingerprint: req.Fingerprint,
+	}
+	cmdParams, _ := json.Marshal(map[string]any{"command": renderCmd, "arguments": []any{arg}})
+	if rpcE := srv.handleRenderCommand(message{ID: json.RawMessage(`99`), Method: "workspace/executeCommand", Params: cmdParams}); rpcE != nil {
+		t.Fatalf("handleRenderCommand: %v", rpcE)
+	}
+	<-rendererEntered
+
+	// Wave 1 of unrelated workspace indexing completes while renderer is running.
+	srv.handleAnalysisResult(completed{epoch: srv.epoch, unchIn: false})
+	close(releaseRenderer)
+
+	// Each time a render response arrives, deliver it and then simulate another unrelated
+	// workspace indexing wave completing while any off-loop revalidation is in flight.
+	waves := 1
+	revalidationRounds := 0
+	for srv.renderBusy {
+		select {
+		case resp := <-srv.rendered:
+			if resp.revalidations > revalidationRounds {
+				revalidationRounds = resp.revalidations
+			}
+			srv.handleRenderResponse(resp)
+			if srv.renderBusy && waves < 4 {
+				waves++
+				srv.handleAnalysisResult(completed{epoch: srv.epoch, unchIn: false})
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for render response")
+		}
+	}
+
+	if strings.Contains(out.String(), "-32803") || !strings.Contains(out.String(), `"valid-render-ok"`) {
+		t.Fatalf("Round 2 Defect 3 regression: unrelated workspace indexing waves killed valid render: %q", out.String())
+	}
+	if revalidationRounds != 0 {
+		t.Fatalf("Round 2 Defect 3 regression: unrelated workspace indexing waves triggered %d unnecessary render revalidations", revalidationRounds)
+	}
+}

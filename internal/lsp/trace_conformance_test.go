@@ -274,9 +274,11 @@ func TestEmitLSPServerTLATrace(t *testing.T) {
 
 	deliverBoth := func(wsFirst bool) {
 		t.Helper()
+		s.ws.mu.Lock()
 		s.ready = nil
 		s.startAnalysis()
 		records = append(records, observeServerState(t, s, uriMap, "debounceFire", nil))
+		s.ws.mu.Unlock()
 
 		var docRes, wsRes completed
 		var gotDoc, gotWS bool
@@ -351,7 +353,10 @@ func TestEmitLSPServerTLATrace(t *testing.T) {
 	records = append(records, observeServerState(t, s, uriMap, "clientOpenOrChange", map[string]any{"uri": "u1", "content": "clean"}))
 	deliverBoth(true)
 
-	// Step 6: Foreground read request -> cancel -> finish (deterministic slot hold via s.ws.mu).
+	// Step 6: Foreground read request -> cancel -> worker releases slot -> main loop finishes req.
+	// Holding s.ws.mu keeps the worker blocked at s.ws.lookupPath so cancelReq deterministically
+	// observes the slot still held (matching server.go:1044-1055), and receiving from s.queries
+	// provides happens-before synchronization after defer <-slots (server.go:1092) before finishReq.
 	s.ws.mu.Lock()
 	hoverMsg := makeRPCMessage(t, "r1", "textDocument/hover", map[string]any{
 		"textDocument": map[string]any{"uri": u1},
@@ -364,15 +369,17 @@ func TestEmitLSPServerTLATrace(t *testing.T) {
 	records = append(records, observeServerState(t, s, uriMap, "cancelReq", map[string]any{"req": "r1"}))
 	s.ws.mu.Unlock()
 
+	var cancelledQ queryResult
 	select {
-	case q := <-s.queries:
-		s.handleQueryResult(q)
+	case cancelledQ = <-s.queries:
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for cancelled read query")
 	}
+	records = append(records, observeServerState(t, s, uriMap, "workerReleaseSlot", map[string]any{"req": "r1"}))
+	s.handleQueryResult(cancelledQ)
 	records = append(records, observeServerState(t, s, uriMap, "finishReq", map[string]any{"req": "r1"}))
 
-	// Step 7: Foreground edit request -> finish.
+	// Step 7: Foreground edit request -> worker releases slot -> main loop finishes req.
 	s.ws.mu.Lock()
 	refMsg := makeRPCMessage(t, "r2", "textDocument/references", map[string]any{
 		"textDocument": map[string]any{"uri": u1},
@@ -383,12 +390,14 @@ func TestEmitLSPServerTLATrace(t *testing.T) {
 	records = append(records, observeServerState(t, s, uriMap, "dispatchReq", map[string]any{"req": "r2", "lane": "edit"}))
 	s.ws.mu.Unlock()
 
+	var editQ queryResult
 	select {
-	case q := <-s.queries:
-		s.handleQueryResult(q)
+	case editQ = <-s.queries:
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for edit query")
 	}
+	records = append(records, observeServerState(t, s, uriMap, "workerReleaseSlot", map[string]any{"req": "r2"}))
+	s.handleQueryResult(editQ)
 	records = append(records, observeServerState(t, s, uriMap, "finishReq", map[string]any{"req": "r2"}))
 
 	// Step 8: Remove workspace folder -> verifies NoGhostDiagnosticWhenUnowned.
@@ -440,6 +449,21 @@ func TestEmitLSPServerTLATrace(t *testing.T) {
 		t.Fatal("failed to locate docWorkerDeliver step for negative control")
 	}
 	writeTraceNDJSON(t, filepath.Join(outDir, "lspserver_bad_downgrade.ndjson"), badDown)
+
+	// Negative control 3: Illegal transition order (finishReq before workerReleaseSlot -> TLC must deadlock).
+	badOrder := cloneTraceRecords(records)
+	swappedReq := false
+	for i := range badOrder {
+		if badOrder[i]["op"] == "workerReleaseSlot" && i+1 < len(badOrder) && badOrder[i+1]["op"] == "finishReq" {
+			badOrder[i], badOrder[i+1] = badOrder[i+1], badOrder[i]
+			swappedReq = true
+			break
+		}
+	}
+	if !swappedReq {
+		t.Fatal("failed to locate workerReleaseSlot/finishReq pair for negative control")
+	}
+	writeTraceNDJSON(t, filepath.Join(outDir, "lspserver_bad_illegal_order.ndjson"), badOrder)
 }
 
 const (
@@ -450,6 +474,11 @@ metadata:
   namespace: argocd
 spec:
   description: primary
+  sourceRepos:
+    - '*'
+  destinations:
+    - server: '*'
+      namespace: '*'
 `
 	traceAppRefP1YAML = `apiVersion: argoproj.io/v1alpha1
 kind: Application
@@ -483,65 +512,83 @@ func buildProjHeavyYAML() string {
 	return b.String()
 }
 
+func observeIndexCoordStateLocked(t *testing.T, ws *workspaceIndex, rootPath string, logicalToCanon map[string]source.URI, op string, extra map[string]any) map[string]any {
+	t.Helper()
+	root := ws.roots[rootPath]
+	if root == nil {
+		t.Fatalf("missing indexedRoot for %s", rootPath)
+	}
+	files := map[string]any{}
+	for logical, cu := range logicalToCanon {
+		f := ws.files[cu]
+		_, factsPresent, _ := ws.facts.GetFile(cu)
+		if f == nil {
+			files[logical] = map[string]any{
+				"present":         false,
+				"rev":             0,
+				"hasProj":         false,
+				"err":             false,
+				"incomplete":      false,
+				"invalidated":     false,
+				"workRead":        false,
+				"waiting":         ws.queue.Waiting(cu),
+				"hasFacts":        factsPresent,
+				"schemaDiagCount": 0,
+				"diagCount":       0,
+			}
+		} else {
+			schemaCnt := 0
+			if len(f.schema) > 0 {
+				schemaCnt = 1
+			}
+			diagCnt := 0
+			if len(f.diagnostics) > 0 {
+				diagCnt = 1
+			}
+			files[logical] = map[string]any{
+				"present":         true,
+				"rev":             int(f.revision),
+				"hasProj":         hasProject(f.summary),
+				"err":             f.err != nil,
+				"incomplete":      f.incomplete,
+				"invalidated":     f.invalidated,
+				"workRead":        f.workRead,
+				"waiting":         ws.queue.Waiting(cu),
+				"hasFacts":        factsPresent,
+				"schemaDiagCount": schemaCnt,
+				"diagCount":       diagCnt,
+			}
+		}
+	}
+	rec := map[string]any{
+		"op":                   op,
+		"pending":              root.pending,
+		"readPending":          root.readPending,
+		"discovered":           root.discovered,
+		"scanComplete":         root.scanComplete,
+		"finalDomain":          root.finalDomain,
+		"eventSeq":             int(ws.event),
+		"docsSerial":           documentsInternalSerial(ws.documents),
+		"summaryBytesPositive": ws.summaryBytes > 0,
+		"scopeReads":           map[string]any{"s1": root.scopeReads["root"]},
+		"scopeInvalid":         map[string]any{"s1": root.scopeInvalid["root"]},
+		"issues":               map[string]any{"s1": root.issues["root"]},
+		"projectGen":           map[string]any{"s1": int(root.projectGeneration["root"])},
+		"scopeComplete":        map[string]any{"s1": ws.scopeComplete(root, "root")},
+		"files":                files,
+	}
+	for k, v := range extra {
+		rec[k] = v
+	}
+	return rec
+}
+
 func observeIndexCoordState(t *testing.T, ws *workspaceIndex, rootPath string, logicalToCanon map[string]source.URI, op string, extra map[string]any) map[string]any {
 	t.Helper()
 	var rec map[string]any
 	ws.withRLock(func() {
-		root := ws.roots[rootPath]
-		if root == nil {
-			t.Fatalf("missing indexedRoot for %s", rootPath)
-		}
-		files := map[string]any{}
-		for logical, cu := range logicalToCanon {
-			f := ws.files[cu]
-			_, factsPresent, _ := ws.facts.GetFile(cu)
-			if f == nil {
-				files[logical] = map[string]any{
-					"present":     false,
-					"rev":         0,
-					"hasProj":     false,
-					"err":         false,
-					"incomplete":  false,
-					"invalidated": false,
-					"workRead":    false,
-					"waiting":     ws.queue.Waiting(cu),
-					"hasFacts":    factsPresent,
-				}
-			} else {
-				files[logical] = map[string]any{
-					"present":     true,
-					"rev":         int(f.revision),
-					"hasProj":     hasProject(f.summary),
-					"err":         f.err != nil,
-					"incomplete":  f.incomplete,
-					"invalidated": f.invalidated,
-					"workRead":    f.workRead,
-					"waiting":     ws.queue.Waiting(cu),
-					"hasFacts":    factsPresent,
-				}
-			}
-		}
-		rec = map[string]any{
-			"op":                   op,
-			"pending":              root.pending,
-			"readPending":          root.readPending,
-			"discovered":           root.discovered,
-			"scanComplete":         root.scanComplete,
-			"finalDomain":          root.finalDomain,
-			"eventSeq":             int(ws.event),
-			"docsSerial":           documentsInternalSerial(ws.documents),
-			"summaryBytesPositive": ws.summaryBytes > 0,
-			"scopeReads":           map[string]any{"s1": root.scopeReads["root"]},
-			"scopeInvalid":         map[string]any{"s1": root.scopeInvalid["root"]},
-			"issues":               map[string]any{"s1": root.issues["root"]},
-			"projectGen":           map[string]any{"s1": int(root.projectGeneration["root"])},
-			"scopeComplete":        map[string]any{"s1": ws.scopeComplete(root, "root")},
-			"files":                files,
-		}
+		rec = observeIndexCoordStateLocked(t, ws, rootPath, logicalToCanon, op, extra)
 	})
-	for k, v := range extra {
-		rec[k] = v
-	}
 	return rec
 }
 
@@ -553,6 +600,9 @@ func TestEmitIndexCoordTLATrace(t *testing.T) {
 
 	ctx := context.Background()
 	rootDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rootDir, ".argocd-ls.yaml"), []byte("controlPlaneNamespace: argocd\n"), 0o600); err != nil {
+		t.Fatalf("write .argocd-ls.yaml: %v", err)
+	}
 	p1 := filepath.Join(rootDir, "project.yaml")
 	p2 := filepath.Join(rootDir, "app.yaml")
 	if err := os.WriteFile(p1, []byte(traceProjYAML), 0o600); err != nil {
@@ -588,11 +638,30 @@ func TestEmitIndexCoordTLATrace(t *testing.T) {
 
 	var recMu sync.Mutex
 	workerForURI := map[source.URI]string{}
+	nextPopWorker := ""
 	ws.tracePhase = func(step string, uri source.URI) {
 		recMu.Lock()
 		defer recMu.Unlock()
 		wName := workerForURI[uri]
 		records = append(records, observeIndexCoordState(t, ws, rootDir, logicalToCanon, step, map[string]any{"worker": wName}))
+	}
+	ws.tracePhaseLocked = func(step string, uri source.URI) {
+		recMu.Lock()
+		defer recMu.Unlock()
+		switch step {
+		case "workerPop":
+			wName := nextPopWorker
+			if wName == "" {
+				wName = "w1"
+			}
+			workerForURI[uri] = wName
+			records = append(records, observeIndexCoordStateLocked(t, ws, rootDir, logicalToCanon, step, map[string]any{
+				"worker": wName,
+				"uri":    canonToLogical[uri],
+			}))
+		case "applySyncOpen", "enqueueReadyDomain":
+			records = append(records, observeIndexCoordStateLocked(t, ws, rootDir, logicalToCanon, step, nil))
+		}
 	}
 
 	// Step 1: Real scanner discovery of u1 and u2, then ScannerFinish.
@@ -625,19 +694,13 @@ func TestEmitIndexCoordTLATrace(t *testing.T) {
 	popOne := func(workerName string) poppedWork {
 		t.Helper()
 		var popped []poppedWork
+		nextPopWorker = workerName
 		ws.withLock(func() { popped = ws.popBatchLocked(ctx, 1) })
+		nextPopWorker = ""
 		if len(popped) != 1 {
 			t.Fatalf("expected 1 popped job for %s, got %d", workerName, len(popped))
 		}
-		w := popped[0]
-		recMu.Lock()
-		workerForURI[w.job.URI] = workerName
-		records = append(records, observeIndexCoordState(t, ws, rootDir, logicalToCanon, "workerPop", map[string]any{
-			"worker": workerName,
-			"uri":    canonToLogical[w.job.URI],
-		}))
-		recMu.Unlock()
-		return w
+		return popped[0]
 	}
 
 	// Step 2: Concurrent 2-worker batch pop (w1 and w2 both hold reads -> scopeReads=2!).
@@ -651,7 +714,6 @@ func TestEmitIndexCoordTLATrace(t *testing.T) {
 
 	// Step 3: EnqueueReadyDomain drains deferredDomain + finalDomain, re-processing u1 and u2.
 	ws.withLock(func() { ws.enqueueReadyDomainLocked() })
-	records = append(records, observeIndexCoordState(t, ws, rootDir, logicalToCanon, "enqueueReadyDomain", nil))
 	for {
 		var pending int
 		ws.withRLock(func() { pending = root.pending })
@@ -673,7 +735,10 @@ func TestEmitIndexCoordTLATrace(t *testing.T) {
 		}
 	})
 
-	// Step 4: Open u1 with projHeavy (256 schema diags + 1 domain diag = 257 > 256 -> REAL Phase 3 overflow!).
+	// Step 4: Open u1 with projHeavy (256 schema diags + 1 domain diag = 257 > 256 -> REAL Phase 3 overflow!)
+	// and drive REAL ws.advance() to full convergence, including enqueueReadyDomainLocked() and follow-up
+	// read=false passes! This ensures Round 2 Defect 1 (overflow diagnostic wiped to [] / livelock) cannot escape.
+	ws.traceMaxWave = 1
 	projHeavy := buildProjHeavyYAML()
 	snap, err := ws.documents.Open(source.URI(u1Spelling), projHeavy)
 	if err != nil {
@@ -697,52 +762,60 @@ func TestEmitIndexCoordTLATrace(t *testing.T) {
 			revision: snap.Revision(),
 		},
 	}
-	_, _ = ws.apply(ctx, []string{rootDir}, openBufs, "", workspaceEvents{})
-	records = append(records, observeIndexCoordState(t, ws, rootDir, logicalToCanon, "applySyncOpen", nil))
-
-	// Process u1: CommitFacts commits AppProject p1 (projectGen 1->2, enqueues affected u2),
-	// then CommitDiag hits REAL limited=true overflow (revokes facts, issues 0->1, projectGen 2->3, finalDomain=true!).
-	jobHeavy := popOne("w1")
-	var resHeavy completed
-	ws.runPopped(ctx, jobHeavy, newAnalyzer(ws.schemas), &resHeavy)
+	convergedOverflow := false
+	for i := 0; i < 10; i++ {
+		res := ws.advance(ctx, 2, []string{rootDir}, openBufs, "", workspaceEvents{
+			files: map[string]bool{}, reset: map[string]bool{}, reconcile: map[string]bool{},
+		})
+		if !res.more {
+			convergedOverflow = true
+			break
+		}
+	}
+	if !convergedOverflow {
+		t.Fatal("ws.advance() did not converge after Phase 3 overflow")
+	}
 
 	ws.withRLock(func() {
 		f1 := ws.files[u1Canon]
 		if f1 == nil || f1.err == nil || !f1.incomplete {
-			t.Fatalf("expected real Phase 3 overflow error on u1, got %+v", f1)
+			t.Fatalf("expected real Phase 3 overflow error on u1 after advance(), got %+v", f1)
+		}
+		if len(f1.schema) == 0 || len(f1.diagnostics) == 0 {
+			t.Fatalf("Round 2 Defect 1 regression in trace: u1 overflow diagnostics wiped after advance(): schema=%d diag=%d", len(f1.schema), len(f1.diagnostics))
 		}
 		if root.projectGeneration["root"] != 3 {
 			t.Fatalf("expected projectGeneration=3 after Phase 3 overflow, got %d", root.projectGeneration["root"])
 		}
-		if !root.finalDomain {
-			t.Fatal("expected finalDomain=true after Phase 3 overflow")
+		if root.finalDomain {
+			t.Fatal("expected finalDomain=false after advance() drained enqueueReadyDomainLocked()")
 		}
 	})
 
-	// Process affected u2 enqueued by u1's facts commit/removal.
-	jobAff := popOne("w2")
-	var resAff completed
-	ws.runPopped(ctx, jobAff, newAnalyzer(ws.schemas), &resAff)
-
-	// Step 5: Close u1 -> re-read clean project.yaml from disk -> recovers to scopeComplete=true.
+	// Step 5: Close u1 and drive REAL ws.advance() to full recovery (scopeComplete=true).
 	ws.documents.Close(source.URI(u1Spelling))
 	ws.documents.Invalidate(source.URI(u1Spelling))
 	ws.withdraw(u1Spelling)
 	records = append(records, observeIndexCoordState(t, ws, rootDir, logicalToCanon, "closeBuffer", map[string]any{"uri": "u1"}))
 
-	_, _ = ws.apply(ctx, []string{rootDir}, nil, "", workspaceEvents{})
-	records = append(records, observeIndexCoordState(t, ws, rootDir, logicalToCanon, "applySyncOpen", nil))
-
-	for {
-		var pending int
-		ws.withRLock(func() { pending = root.pending })
-		if pending == 0 {
+	convergedRecovery := false
+	for i := 0; i < 10; i++ {
+		res := ws.advance(ctx, 3, []string{rootDir}, nil, "", workspaceEvents{
+			files: map[string]bool{}, reset: map[string]bool{}, reconcile: map[string]bool{},
+		})
+		if !res.more {
+			convergedRecovery = true
 			break
 		}
-		j := popOne("w1")
-		var r completed
-		ws.runPopped(ctx, j, newAnalyzer(ws.schemas), &r)
 	}
+	if !convergedRecovery {
+		t.Fatal("ws.advance() did not converge after closing u1")
+	}
+	ws.withRLock(func() {
+		if !ws.scopeComplete(root, "root") {
+			t.Fatal("expected scopeComplete=true after close recovery")
+		}
+	})
 
 	writeTraceNDJSON(t, filepath.Join(outDir, "indexcoord.ndjson"), records)
 
@@ -766,7 +839,33 @@ func TestEmitIndexCoordTLATrace(t *testing.T) {
 	}
 	writeTraceNDJSON(t, filepath.Join(outDir, "indexcoord_bad_projgen.ndjson"), badPG)
 
-	// Negative control 2: Illegal phase ordering (workerCommitDiag before workerDomainRead -> TLC must deadlock).
+	// Negative control 2: Simulate pre-fix Round 2 Defect 1 (overflow schema/diagnostics wiped to 0 after enqueueReadyDomain).
+	badWipe := cloneTraceRecords(records)
+	sawOverflowEnq := false
+	wiped := false
+	for i := range badWipe {
+		if badWipe[i]["op"] == "enqueueReadyDomain" {
+			iss := badWipe[i]["issues"].(map[string]any)
+			if int(iss["s1"].(float64)) == 1 {
+				sawOverflowEnq = true
+			}
+		} else if sawOverflowEnq && badWipe[i]["op"] == "workerCommitDiag" {
+			files := badWipe[i]["files"].(map[string]any)
+			u1f := files["u1"].(map[string]any)
+			if u1f["err"].(bool) {
+				u1f["schemaDiagCount"] = 0
+				u1f["diagCount"] = 0
+				wiped = true
+				break
+			}
+		}
+	}
+	if !wiped {
+		t.Fatal("failed to locate post-overflow enqueueReadyDomain workerCommitDiag step for negative control")
+	}
+	writeTraceNDJSON(t, filepath.Join(outDir, "indexcoord_bad_overflow_wipe.ndjson"), badWipe)
+
+	// Negative control 3: Illegal phase ordering (workerCommitDiag before workerDomainRead -> TLC must deadlock).
 	badPhase := cloneTraceRecords(records)
 	swapped := false
 	for i := range badPhase {
@@ -780,4 +879,11 @@ func TestEmitIndexCoordTLATrace(t *testing.T) {
 		t.Fatal("failed to locate workerDomainRead/workerCommitDiag pair for negative control")
 	}
 	writeTraceNDJSON(t, filepath.Join(outDir, "indexcoord_bad_illegal_phase.ndjson"), badPhase)
+
+	// Negative control 4: Illegal transition (enqueueReadyDomain when quiescent with finalDomain=false -> TLC must deadlock).
+	badEnq := cloneTraceRecords(records)
+	last := cloneTraceRecords(records[len(records)-1:])[0]
+	last["op"] = "enqueueReadyDomain"
+	badEnq = append(badEnq, last)
+	writeTraceNDJSON(t, filepath.Join(outDir, "indexcoord_bad_illegal_enqueue.ndjson"), badEnq)
 }
