@@ -41,7 +41,7 @@ Pure static-semantics properties (full vs compact `Summary` homomorphism, multi-
 
 ## Running SANY2, TLC, and Trace Validation
 
-With Java 21, `tla2tools.jar` (SHA-256 `f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a`), and `CommunityModules-deps.jar` (SHA-256 `8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d`) installed outside the repository, run the full verification suite enforced by the `formal-tla` job in [`.github/workflows/native.yml`](../.github/workflows/native.yml):
+With Java 21, `tla2tools.jar` (SHA-256 `60f4f0a3d591b159868005c3a00c76859b4cd709a8a7817a414b6e9380f0875f`), and `CommunityModules-deps.jar` (SHA-256 `8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d`) installed outside the repository, run the full verification suite enforced by the `formal-tla` job in [`.github/workflows/native.yml`](../.github/workflows/native.yml):
 
 ```sh
 TLA2TOOLS_JAR=/path/to/tla2tools.jar \
