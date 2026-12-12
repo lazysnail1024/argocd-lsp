@@ -279,8 +279,14 @@ func writeDocumentMeaningFast(h hash.Hash, doc Document) {
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
+			loc := c.locations[k]
 			w.writeString(k)
-			w.writeString(c.locations[k].kind)
+			w.writeString(loc.kind)
+			if loc.exactScalar {
+				w.writeByte(1)
+			} else {
+				w.writeByte(0)
+			}
 		}
 	}
 

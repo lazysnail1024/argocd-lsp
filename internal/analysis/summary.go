@@ -11,6 +11,7 @@ import (
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/index"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
+	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
 )
 
 func ProjectKey(ns, n string) index.Key {
@@ -149,7 +150,15 @@ func detachDocument(orig Document) Document {
 		o := orig.origin(parts)
 		sp := o.Node.Span()
 		r, _ := spanRange(orig.Snapshot, sp)
-		doc.compact.locations[key] = compactLocation{sp, r, internOriginKind(o.Kind)}
+		exactScalar := false
+		if o.Kind == "exact" && o.Node.Kind() == yamlview.Scalar && !o.Node.Damaged() && !strings.ContainsAny(o.Node.Raw(), "\r\n") {
+			if val := literal(valueAt(orig.Value, parts)); val != "" {
+				if decoded, ok := decodeKey(o.Node.Raw()); ok && decoded == val {
+					exactScalar = true
+				}
+			}
+		}
+		doc.compact.locations[key] = compactLocation{sp, r, internOriginKind(o.Kind), exactScalar}
 	}
 	rememberKey("", nil)
 	rememberKey("metadata/name", pathMetadataName)
@@ -157,40 +166,49 @@ func detachDocument(orig Document) Document {
 	spec := specObj(orig)
 	switch orig.Kind {
 	case "AppProject":
-		policy := M{}
-		if sr, ok1 := spec["sourceRepos"].([]any); ok1 {
-			outSR := make([]any, len(sr))
-			for i, x := range sr {
-				outSR[i] = summaryScalar(x)
-			}
-			policy["sourceRepos"] = outSR
-		}
-		if xs, ok := spec["destinations"].([]any); ok {
-			outDest := make([]any, len(xs))
-			for i, e := range xs {
-				if m := object(e); m != nil {
-					outDest[i] = summaryFields(m, "name", "server", "namespace")
+		if spec != nil {
+			policy := M{}
+			if sr, ok1 := spec["sourceRepos"].([]any); ok1 {
+				outSR := make([]any, len(sr))
+				for i, x := range sr {
+					outSR[i] = summaryScalar(x)
 				}
+				policy["sourceRepos"] = outSR
 			}
-			policy["destinations"] = outDest
+			if xs, ok := spec["destinations"].([]any); ok {
+				outDest := make([]any, len(xs))
+				for i, e := range xs {
+					if m := object(e); m != nil {
+						outDest[i] = summaryFields(m, "name", "server", "namespace")
+					}
+				}
+				policy["destinations"] = outDest
+			}
+			doc.Value["spec"] = policy
+		} else if rawSpec, present := orig.Value["spec"]; present {
+			doc.Value["spec"] = summaryScalar(rawSpec)
 		}
-		doc.Value["spec"] = policy
 	case "Application":
-		val := summaryFields(spec, "project")
-		if dest := object(spec["destination"]); dest != nil {
-			val["destination"] = summaryFields(dest, "name", "server", "namespace")
-		}
-		if raw, ok1 := spec["source"]; ok1 {
-			val["source"] = compactSource(raw)
-		}
-		if xs, ok2 := spec["sources"].([]any); ok2 {
-			outSrc := make([]any, len(xs))
-			for i, x := range xs {
-				outSrc[i] = compactSource(x)
+		var val M
+		if spec != nil {
+			val = summaryFields(spec, "project")
+			if dest := object(spec["destination"]); dest != nil {
+				val["destination"] = summaryFields(dest, "name", "server", "namespace")
 			}
-			val["sources"] = outSrc
+			if raw, ok1 := spec["source"]; ok1 {
+				val["source"] = compactSource(raw)
+			}
+			if xs, ok2 := spec["sources"].([]any); ok2 {
+				outSrc := make([]any, len(xs))
+				for i, x := range xs {
+					outSrc[i] = compactSource(x)
+				}
+				val["sources"] = outSrc
+			}
+			doc.Value["spec"] = val
+		} else if rawSpec, present := orig.Value["spec"]; present {
+			doc.Value["spec"] = summaryScalar(rawSpec)
 		}
-		doc.Value["spec"] = val
 		rememberKey("spec", pathSpec)
 		rememberKey("spec/project", pathSpecProject)
 		rememberKey("spec/destination", pathSpecDestination)

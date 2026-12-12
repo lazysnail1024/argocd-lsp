@@ -32,6 +32,11 @@ func Load(ctx context.Context, root, selectedScope, selectedFile, override strin
 	return load(ctx, root, selectedScope, selectedFile, override, nil, nil, nil, &rem, false)
 }
 
+func LoadWithBuffers(ctx context.Context, root, selectedScope, selectedFile, override string, buffers map[string]source.Snapshot) (Input, error) {
+	rem := MaxRetainedText
+	return load(ctx, root, selectedScope, selectedFile, override, nil, buffers, nil, &rem, false)
+}
+
 func LoadBuffers(ctx context.Context, root, target string, config *string, buffers map[string]source.Snapshot, roots []string, remaining *int) (Input, error) {
 	return load(ctx, root, "", "", target, config, buffers, roots, remaining, false)
 }
@@ -130,13 +135,14 @@ func load(ctx context.Context, root, selectedScope, selectedFile, override strin
 	}
 	slices.Sort(paths)
 	type pendingFile struct {
-		resolved string
-		sel      fileSelection
-		tgt      Target
-		snap     source.Snapshot
-		opened   bool
-		data     []byte
-		readErr  error
+		resolved      string
+		sel           fileSelection
+		tgt           Target
+		snap          source.Snapshot
+		opened        bool
+		readAttempted bool
+		data          []byte
+		readErr       error
 	}
 	seen, selectedOwner, resolver := map[string]bool{}, "", NewPathResolver()
 	pending := make([]pendingFile, 0, len(paths))
@@ -179,14 +185,42 @@ func load(ctx context.Context, root, selectedScope, selectedFile, override strin
 			diskIndices = append(diskIndices, idx)
 		}
 	}
+	errBudgetRetry := errors.New("budget retry")
 	usedParallel := len(diskIndices) >= 4
 	if usedParallel {
 		workers := min(runtime.GOMAXPROCS(0), 8, len(diskIndices))
-		readCtx, cancelReads := context.WithCancel(ctx)
-		defer cancelReads()
+		initialRem := max(*remaining, 0)
 		var nextIdx atomic.Int64
-		var atomicRem atomic.Int64
-		atomicRem.Store(int64(*remaining))
+		var earliestErr atomic.Int64
+		earliestErr.Store(int64(len(diskIndices)))
+		var remMu sync.Mutex
+		avail := initialRem
+		reserve := func() int {
+			remMu.Lock()
+			defer remMu.Unlock()
+			grant := min(avail, MaxFileText)
+			avail -= grant
+			return grant
+		}
+		refund := func(n int) {
+			if n <= 0 {
+				return
+			}
+			remMu.Lock()
+			avail += n
+			remMu.Unlock()
+		}
+		recordErr := func(di int) {
+			for {
+				cur := earliestErr.Load()
+				if int64(di) >= cur {
+					return
+				}
+				if earliestErr.CompareAndSwap(cur, int64(di)) {
+					return
+				}
+			}
+		}
 		var wg sync.WaitGroup
 		wg.Add(workers)
 		for range workers {
@@ -194,22 +228,28 @@ func load(ctx context.Context, root, selectedScope, selectedFile, override strin
 				defer wg.Done()
 				for {
 					i := int(nextIdx.Add(1) - 1)
-					if i >= len(diskIndices) || readCtx.Err() != nil {
+					if i >= len(diskIndices) || int64(i) >= earliestErr.Load() || ctx.Err() != nil {
 						return
 					}
 					pf := &pending[diskIndices[i]]
-					rem := max(int(atomicRem.Load()), 0)
-					b, e := readStable(readCtx, pf.resolved, rem)
-					pf.data, pf.readErr = b, e
+					granted := reserve()
+					b, e := readStable(ctx, pf.resolved, granted)
 					if e != nil {
-						cancelReads()
+						refund(granted)
+						if we, ok := e.(*Error); ok && we.Code == "INPUT_BUDGET_EXCEEDED" && granted < min(initialRem, MaxFileText) {
+							pf.readErr = errBudgetRetry
+							pf.readAttempted = true
+							recordErr(i)
+							return
+						}
+						pf.readErr = e
+						pf.readAttempted = true
+						recordErr(i)
 						return
 					}
-					if atomicRem.Add(-int64(len(b))) < 0 {
-						pf.readErr = &Error{"INPUT_BUDGET_EXCEEDED", "retained snapshot text exceeds 128 MiB"}
-						cancelReads()
-						return
-					}
+					refund(granted - len(b))
+					pf.data = b
+					pf.readAttempted = true
 				}
 			}()
 		}
@@ -221,6 +261,7 @@ func load(ctx context.Context, root, selectedScope, selectedFile, override strin
 			}
 			pf := &pending[idx]
 			pf.data, pf.readErr = readStable(ctx, pf.resolved, *remaining)
+			pf.readAttempted = true
 			if pf.readErr != nil {
 				break
 			}
@@ -232,8 +273,17 @@ func load(ctx context.Context, root, selectedScope, selectedFile, override strin
 		snap, tgt := pf.snap, pf.tgt
 		if !pf.opened {
 			input.AcquisitionReads++
-			if pf.readErr != nil && ctx.Err() == nil && errors.Is(pf.readErr, context.Canceled) {
+			if usedParallel && (!pf.readAttempted || errors.Is(pf.readErr, errBudgetRetry)) {
+				for k := i; k < len(pending); k++ {
+					if !pending[k].opened && pending[k].data != nil {
+						pending[k].data = nil
+						if pending[k].readErr == nil {
+							pending[k].readAttempted = false
+						}
+					}
+				}
 				pf.data, pf.readErr = readStable(ctx, pf.resolved, *remaining)
+				pf.readAttempted = true
 			}
 			if pf.readErr != nil {
 				if err := ctx.Err(); err != nil {

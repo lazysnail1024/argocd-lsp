@@ -150,13 +150,17 @@ func RenameSourceRef(ctx context.Context, doc Document, pos Position, newName st
 func projectSite(doc Document, p []string, name string, decl bool) projectRenameSite {
 	site := projectRenameSite{document: doc, path: p, name: name, declaration: decl}
 	if c, ok := doc.compactLocation(p); ok {
-		site.span, site.exact = c.span, c.kind == "exact"
+		site.span, site.exact = c.span, c.exactScalar
 		return site
 	}
 	node := doc.location(p)
 	decoded, ok := decodeKey(node.Raw())
 	site.span, site.exact = node.Span(), doc.exact(p) && node.Kind() == yamlview.Scalar && !node.Damaged() && !strings.ContainsAny(node.Raw(), "\r\n") && ok && decoded == name && literal(valueAt(doc.Value, p)) == name
 	return site
+}
+
+func unknownProjectPath(doc Document) bool {
+	return doc.UnknownPaths[""] || doc.UnknownPaths["spec"] || doc.UnknownPaths["spec/project"]
 }
 
 func projectRenameSites(ctx context.Context, documents []Document, options DomainOptions) ([]projectRenameSite, error) {
@@ -212,6 +216,7 @@ func projectRenameSites(ctx context.Context, documents []Document, options Domai
 				continue
 			}
 			spec, ok := v.Value["spec"].(M)
+			unknown := unknownProjectPath(v)
 			if !ok {
 				if doc.Kind == "ApplicationSet" {
 					return nil, Refuse("DYNAMIC_REFERENCE", "an unknown ApplicationSet template prevents a complete Project rename")
@@ -219,24 +224,27 @@ func projectRenameSites(ctx context.Context, documents []Document, options Domai
 				if _, present := v.Value["spec"]; present {
 					return nil, Refuse("INPUT_UNAVAILABLE", "an unknown Application spec prevents a complete Project rename")
 				}
+				if unknown {
+					return nil, Refuse("DYNAMIC_REFERENCE", "an unknown Project field prevents a complete rename")
+				}
 				continue
 			}
 			val, present := spec["project"]
-			if !present && !v.UnknownPaths["spec/project"] {
+			if !present && !unknown {
 				continue
+			}
+			if unknown {
+				return nil, Refuse("DYNAMIC_REFERENCE", "an unknown Project field prevents a complete rename")
 			}
 			name, err := projName(val)
 			if err != nil {
 				return nil, err
 			}
-			if v.UnknownPaths["spec/project"] {
-				return nil, Refuse("DYNAMIC_REFERENCE", "an unknown Project field prevents a complete rename")
-			}
 			if doc.Kind != "ApplicationSet" {
 				sites = append(sites, projectSite(doc, pathSpecProject, name, false))
 			} else if doc.compact != nil {
 				loc, _ := v.compactLocation(pathSpecProject)
-				sites = append(sites, projectRenameSite{document: doc, name: name, span: loc.span, exact: loc.kind == "exact"})
+				sites = append(sites, projectRenameSite{document: doc, name: name, span: loc.span, exact: loc.exactScalar})
 			} else {
 				p := []string{"spec", "template", "spec", "project"}
 				if ov, ok := v.OverrideOrigins["spec/project"]; ok {
@@ -296,7 +304,7 @@ func projectRenameSelection(ctx context.Context, documents []Document, options D
 			if s.document.compact != nil && requireFull {
 				return nil, nil, Refuse("STALE_INPUT", "every affected Project document must be reacquired before rename")
 			}
-			if s.document.compact == nil && !s.exact {
+			if (s.document.compact == nil || s.document.Kind != "ApplicationSet") && !s.exact {
 				return nil, nil, Refuse("SOURCE_NOT_EDITABLE", "a Project binding has a shared, derived or unmapped source")
 			}
 			uris[docURI(s.document)] = true

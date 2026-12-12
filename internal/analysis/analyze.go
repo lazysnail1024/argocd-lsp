@@ -6,7 +6,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/lazysnail1024/argocd-lsp/internal/assets"
 	wt "github.com/lazysnail1024/argocd-lsp/internal/worktrace"
+	"github.com/lazysnail1024/k8s-crd-toolkit/schemavalidate"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
 	schema "github.com/santhosh-tekuri/jsonschema/v6"
@@ -263,12 +265,149 @@ func (a *Analyzer) AnalyzeParsed(ctx context.Context, parsed ParsedFile, target 
 				}
 				emit(document.location(e.InstanceLocation), code, document.locationMessage(e.InstanceLocation, e.Error()))
 			})
+		} else if target == "auto" && autoVersionSensitive(document) {
+			if conflict, err := a.autoJointConflict(ctx, document, prepared); err != nil {
+				return result, err
+			} else if conflict != nil {
+				result.Diagnostics = append(result.Diagnostics, *conflict)
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
 	}
 	return result, nil
+}
+
+func appHasSoleSourceRef(spec M) bool {
+	sources := objectSlice(spec["sources"])
+	if len(sources) != 1 {
+		return false
+	}
+	src := object(sources[0])
+	if literal(src["ref"]) != "" {
+		return true
+	}
+	if helm := object(src["helm"]); helm != nil {
+		for _, vf := range helmValuePaths(helm) {
+			if strings.HasPrefix(literal(vf.value), "$") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func autoVersionSensitive(doc Document) bool {
+	switch doc.Kind {
+	case "Application":
+		return appHasSoleSourceRef(specObj(doc))
+	case "ApplicationSet":
+		if _, hasPatch := specObj(doc)["templatePatch"].(string); hasPatch {
+			return true
+		}
+		variants, _ := appSetVariants(doc)
+		for _, v := range variants {
+			if v.Kind == "Application" && appHasSoleSourceRef(specObj(v)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *Analyzer) autoJointConflict(ctx context.Context, doc Document, prepared preparedSchema) (*Diagnostic, error) {
+	meta, err := assets.CompatibilityIndex()
+	if err != nil {
+		return nil, nil
+	}
+	idx, ok := meta.Kinds[doc.Kind]
+	if !ok || len(idx.Profiles) <= 1 || len(prepared.compiled.AnyOf) != len(idx.Branches) {
+		return nil, nil
+	}
+	schemaSet := make([]bool, len(meta.Versions))
+	valMemo := schemavalidate.NewMemo()
+	hasSchemaMatch := false
+	for i, br := range idx.Branches {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if e := validateSchemaMemo(ctx, prepared.compiled.AnyOf[i], doc.Value, valMemo); e == nil {
+			for _, id := range br.Versions {
+				schemaSet[id] = true
+				hasSchemaMatch = true
+			}
+		} else if _, isVal := e.(*schema.ValidationError); !isVal {
+			return nil, e
+		}
+	}
+	if !hasSchemaMatch {
+		return nil, nil
+	}
+	_, hasPatch := specObj(doc)["templatePatch"].(string)
+	var firstReason string
+	var firstRange Range
+	hasFirst := false
+	for _, prof := range idx.Profiles {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		intersects := false
+		for _, id := range prof.Versions {
+			if schemaSet[id] {
+				intersects = true
+				break
+			}
+		}
+		if !intersects {
+			continue
+		}
+		cand := doc
+		cand.Target = prof.Representative
+		if doc.Kind == "ApplicationSet" && hasPatch {
+			p, err := a.loadSchema(ctx, prof.Representative, argoAPIVersion, doc.Kind)
+			if err != nil {
+				return nil, err
+			}
+			cand.SchemaData, cand.CompiledSchema, cand.meta = p.data, p.compiled, p.meta
+		}
+		var profileErr *Diagnostic
+		for _, d := range Domain([]Document{cand}, DomainOptions{Context: ctx}) {
+			if d.Severity == 1 {
+				dc := d
+				profileErr = &dc
+				break
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if profileErr == nil {
+			return nil, nil
+		}
+		if !hasFirst {
+			firstReason, firstRange, hasFirst = profileErr.Message, profileErr.Range, true
+		}
+	}
+	if !hasFirst {
+		return nil, nil
+	}
+	for _, d := range Domain([]Document{doc}, DomainOptions{Context: ctx}) {
+		if d.Severity == 1 {
+			return nil, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &Diagnostic{
+		URI:      docURI(doc),
+		Range:    firstRange,
+		Code:     "SCHEMA_VERSION_COMBINATION",
+		Source:   "argocd-ls",
+		Severity: 1,
+		Message:  "No single supported Argo CD release satisfies both this resource's schema and version-specific semantics: " + firstReason,
+	}, nil
 }
 
 func walkValidationLeaves(e *schema.ValidationError, fn func(*schema.ValidationError)) {

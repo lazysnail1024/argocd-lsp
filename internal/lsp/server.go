@@ -247,6 +247,7 @@ func (s *Server) Run() int {
 				for _, r := range s.roots {
 					s.diskGen[r]++
 					s.workEvents.reconcile[r] = true
+					s.ws.markReconcile(r)
 				}
 				s.launch(false)
 			}
@@ -341,7 +342,7 @@ func (s *Server) publish(params publishDiagnosticsParams) {
 	}
 	next := publishedDiagnostic{payload: payload}
 	if cur, opened := s.buffers[params.URI]; params.AnalysisScope == "workspace" && opened && cur.unavailable == "" {
-		if file, cat, _ := s.ws.lookup(params.URI); cat != nil && fileOK(file) && !s.ws.queue.Pending(file.uri) && file.revision == cur.revision {
+		if file, cat, _ := s.ws.lookup(params.URI); cat != nil && file != nil && file.err == nil && !file.invalidated && file.revision != 0 && !s.ws.queue.Pending(file.uri) && file.revision == cur.revision {
 			next.revision, next.target, next.hasInput = cur.revision, stripTarget(file.target), true
 		}
 	}
@@ -368,11 +369,18 @@ func (s *Server) launch(inputChanged bool) {
 	s.arm(120 * time.Millisecond)
 }
 
-func (s *Server) acceptBuffer(uri, text string) (source.Snapshot, error) {
+func (s *Server) acceptBuffer(uri, text string, minRev source.Revision) (source.Snapshot, error) {
+	var snap source.Snapshot
+	var err error
 	if old, open := s.ws.documents.Snapshot(source.URI(uri)); open {
-		return s.ws.documents.Change(source.URI(uri), old.Revision(), []source.Change{{Range: source.Span{End: len(old.Text())}, Text: text}})
+		snap, err = s.ws.documents.Change(source.URI(uri), old.Revision(), []source.Change{{Range: source.Span{End: len(old.Text())}, Text: text}})
+	} else {
+		snap, err = s.ws.documents.Open(source.URI(uri), text)
 	}
-	return s.ws.documents.Open(source.URI(uri), text)
+	for err == nil && snap.Revision() <= minRev {
+		snap, err = s.ws.documents.Change(source.URI(uri), snap.Revision(), nil)
+	}
+	return snap, err
 }
 
 func (s *Server) recordFileEvent(uri string) {
@@ -390,6 +398,7 @@ func (s *Server) recordFileEvent(uri string) {
 		s.workEvents.files[uri] = true
 	} else {
 		s.workEvents.reconcile[root] = true
+		s.ws.markReconcile(root)
 	}
 }
 
@@ -400,6 +409,12 @@ func (s *Server) fitsBuffer(uri string, size int) bool {
 
 func (s *Server) refuseBuffer(uri string, version int, rev source.Revision, reason string) {
 	s.ws.documents.Close(source.URI(uri))
+	if snap, err := s.ws.documents.Open(source.URI(uri), ""); err == nil {
+		s.ws.documents.Close(source.URI(uri))
+		if snap.Revision() > rev {
+			rev = snap.Revision()
+		}
+	}
 	p, _ := workspace.PathFromURI(uri)
 	s.buffers[uri] = buffer{uri: uri, path: p, version: version, revision: rev, unavailable: reason}
 	s.recordFileEvent(uri)
@@ -407,6 +422,9 @@ func (s *Server) refuseBuffer(uri string, version int, rev source.Revision, reas
 		req.stop()
 	}
 	s.launch(true)
+	if workspace.Owner(s.roots, p) == "" {
+		return
+	}
 	v := version
 	s.publish(publishDiagnosticsParams{
 		URI:         uri,
@@ -469,7 +487,7 @@ func (s *Server) handleRenderResponse(r renderResponse) {
 		return
 	}
 	preflightNotice := r.err != nil && r.proof == nil && r.ctx.Err() == nil
-	if r.err == nil && !r.proof.valid(r.ctx, s.buffers, s.roots, s.override, s.ws.renderEvents(s.roots)) {
+	if r.err == nil && !r.proof.valid(r.ctx, s.buffers, s.roots, s.override, s.ws.renderEvents(s.roots), s.diskGen) {
 		r.err = fmt.Errorf("render inputs changed while running; request a fresh render action")
 	}
 	req.stop()
@@ -608,7 +626,9 @@ func (s *Server) handleAnalysisResult(res completed) {
 			AnalysisScope: cmp.Or(pub.phase, "workspace"),
 		})
 		retained := false
-		s.ws.withRLock(func() { retained = s.ws.files[source.URI(pub.uri)] != nil })
+		if p, err := workspace.PathFromURI(pub.uri); err == nil {
+			s.ws.withRLock(func() { retained = s.ws.files[canonURI(p)] != nil })
+		}
 		if pub.version == nil && len(pub.diagnostics) == 0 && !retained {
 			delete(s.published, pub.uri)
 		}
@@ -807,9 +827,13 @@ func (s *Server) handleDidOpen(m message) {
 		s.refuseBuffer(td.URI, td.Version, rev, "open buffer text exceeds the 5 MiB file or 128 MiB retained-text budget")
 		return
 	}
-	snap, err := s.acceptBuffer(td.URI, td.Text)
+	snap, err := s.acceptBuffer(td.URI, td.Text, old.revision)
 	if err != nil {
-		fmt.Fprintln(s.errOut, err)
+		rev := source.Revision(1)
+		if existed {
+			rev = old.revision + 1
+		}
+		s.refuseBuffer(td.URI, td.Version, rev, err.Error())
 		return
 	}
 	s.buffers[td.URI] = buffer{
@@ -872,7 +896,7 @@ func (s *Server) handleDidChange(m message) {
 		fmt.Fprintln(s.errOut, "rejected invalid incremental edit")
 		return
 	}
-	accepted, err := s.acceptBuffer(uri, snap.Text())
+	accepted, err := s.acceptBuffer(uri, snap.Text(), old.revision)
 	if err != nil {
 		s.refuseBuffer(uri, ver, nextRev, err.Error())
 		return
@@ -899,17 +923,23 @@ func (s *Server) handleDidClose(m message) {
 		return
 	}
 	uri := p.TextDocument.URI
-	_, existed := s.buffers[uri]
+	old, existed := s.buffers[uri]
 	s.ws.documents.Close(source.URI(uri))
 	s.recordFileEvent(uri)
 	delete(s.buffers, uri)
 	delete(s.docPublished, uri)
 	if existed {
-		s.publish(publishDiagnosticsParams{
-			URI:           uri,
-			Diagnostics:   []analysis.Diagnostic{},
-			AnalysisScope: "document",
-		})
+		owned := workspace.Owner(s.roots, old.path) != ""
+		if owned || len(s.published[uri].payload) > 0 {
+			s.publish(publishDiagnosticsParams{
+				URI:           uri,
+				Diagnostics:   []analysis.Diagnostic{},
+				AnalysisScope: "document",
+			})
+		}
+		if !owned {
+			delete(s.published, uri)
+		}
 	}
 	s.launch(existed)
 }
@@ -928,6 +958,7 @@ func (s *Server) handleFilesChanged(m message) {
 		for _, r := range s.roots {
 			changedRoots[r] = true
 			s.workEvents.reconcile[r] = true
+			s.ws.markReconcile(r)
 		}
 	}
 	for r := range changedRoots {

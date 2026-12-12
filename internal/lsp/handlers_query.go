@@ -384,11 +384,11 @@ func (s *workspaceIndex) referenceCandidates(ctx context.Context, m message, buf
 		return nil, "", nil, nil, nil
 	}
 	var idxCat *workspace.Catalog
-	var gen, event uint64
+	var gen, event, recEvent uint64
 	complete := false
 	if err := s.withQueryRLock(ctx, func() error {
 		if idxRoot := s.roots[file.Target.Root]; idxRoot != nil && idxRoot.catalog != nil {
-			idxCat, gen, event, complete = idxRoot.catalog, idxRoot.projectGeneration[file.Target.Scope], s.configEvents[file.Target.Root], s.scopeComplete(idxRoot, file.Target.Scope) && idxRoot.pending == 0
+			idxCat, gen, event, recEvent, complete = idxRoot.catalog, idxRoot.projectGeneration[file.Target.Scope], s.configEvents[file.Target.Root], idxRoot.reconcileEvent, s.scopeComplete(idxRoot, file.Target.Scope) && idxRoot.pending == 0
 		}
 		return nil
 	}); err != nil {
@@ -429,7 +429,7 @@ func (s *workspaceIndex) referenceCandidates(ctx context.Context, m message, buf
 		if err != nil {
 			return err
 		}
-		if idxRoot.projectGeneration[file.Target.Scope] != gen || s.configEvents[file.Target.Root] != event {
+		if idxRoot.projectGeneration[file.Target.Scope] != gen || s.configEvents[file.Target.Root] != event || s.reconcileEvents[file.Target.Root] != idxRoot.reconcileEvent || idxRoot.reconcileEvent != recEvent {
 			return index.ErrQueryChanged
 		}
 		proof = &readProof{
@@ -441,6 +441,7 @@ func (s *workspaceIndex) referenceCandidates(ctx context.Context, m message, buf
 			complete:          complete,
 			allProjects:       true,
 			projectGeneration: gen,
+			reconcileEvent:    recEvent,
 			override:          override,
 			diskGeneration:    disk[file.Target.Root],
 			buffers:           buffers,

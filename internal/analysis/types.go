@@ -273,9 +273,10 @@ type (
 		Bytes        int
 	}
 	compactLocation struct {
-		span     source.Span
-		position Range
-		kind     string
+		span        source.Span
+		position    Range
+		kind        string
+		exactScalar bool
 	}
 	compactDocument struct {
 		locations           map[string]compactLocation
@@ -378,10 +379,16 @@ func (doc Document) origin(parts []string) valueOrigin {
 			}
 		}
 		prefix := strings.Join(parts, "/") + "/"
+		var bestKey string
+		var bestNode yamlview.Node
+		found := false
 		for p, node := range doc.OverrideOrigins {
-			if strings.HasPrefix(p, prefix) {
-				return valueOrigin{Node: node, Kind: "derived"}
+			if strings.HasPrefix(p, prefix) && (!found || p < bestKey) {
+				bestKey, bestNode, found = p, node, true
 			}
+		}
+		if found {
+			return valueOrigin{Node: bestNode, Kind: "derived"}
 		}
 	}
 	if doc.Origin == nil {
