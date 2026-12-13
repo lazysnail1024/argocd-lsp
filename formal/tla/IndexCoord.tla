@@ -820,12 +820,11 @@ StateConstraint ==
     /\ docs.serial <= 4
     /\ facts.gen <= 9
 
-\* CI action constraint: avoids redundant no-op external edits and keeps 2-URI / 2-worker
-\* exhaustive BFS fast without cutting off any mid-flight worker or Phase 3 overflow + EnqueueReadyDomain path.
+\* CI action constraint: avoids redundant no-op external edits while allowing both
+\* mid-scan races (before root.discovered) and post-scan Phase 3 overflow + EnqueueReadyDomain paths.
 CIActionConstraint ==
     \/ diskOps' = diskOps
-    \/ ( /\ root.discovered
-         /\ (openBufs'["u1"].open => openBufs'["u1"].content \in {"projHeavy", "app"})
+    \/ ( /\ (openBufs'["u1"].open => openBufs'["u1"].content \in {"projHeavy", "app"})
          /\ (openBufs'["u2"].open => openBufs'["u2"].content = "proj") )
 
 Spec == Init /\ [][Next]_vars

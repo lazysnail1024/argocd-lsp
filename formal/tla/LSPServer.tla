@@ -432,9 +432,10 @@ Fairness ==
 \* Keeps MaxClientOps = 4 exhaustive BFS + temporal liveness fast while preserving
 \* full reachability of:
 \*   - 4-op didOpen -> refuse (normal & ErrLimit) -> didClose -> didOpen on u1
+\*   - unavailable -> full-replacement didChange recovery on u1
 \*   - 2-URI concurrent workspace-first vs document-second non-downgrade (u1 & u2)
 \*   - background WSWorkerBeginRead advancing docsSerial
-\*   - root removal NoGhostDiagnosticWhenUnowned
+\*   - root removal NoGhostDiagnosticWhenUnowned (both before and after opening a buffer)
 \*   - foreground read/edit dispatch -> cancel -> WorkerReleaseSlot -> FinishReq
 CIActionConstraint ==
     \/ clientOps' = clientOps
@@ -445,8 +446,9 @@ CIActionConstraint ==
          /\ (buffers'["u1"] # buffers["u1"] =>
                 \/ (~buffers["u1"].open /\ buffers'["u1"].open /\ buffers'["u1"].content \in {"clean", "partial"} /\ ~buffers'["u1"].unavailable)
                 \/ (buffers["u1"].open /\ ~buffers["u1"].unavailable /\ buffers'["u1"].open /\ buffers'["u1"].unavailable)
+                \/ (buffers["u1"].open /\ buffers["u1"].unavailable /\ buffers'["u1"].open /\ ~buffers'["u1"].unavailable /\ buffers'["u1"].content = "clean")
                 \/ (buffers["u1"].open /\ ~buffers'["u1"].open))
-         /\ (rootOwned' # rootOwned => rootOwned /\ clientOps = 0)
+         /\ (rootOwned' # rootOwned => rootOwned /\ clientOps \in {0, 1})
          /\ (inFlightReqs'["r1"] # inFlightReqs["r1"] => clientOps = 0)
          /\ (inFlightReqs'["r2"] # inFlightReqs["r2"] => inFlightReqs["r1"].state # "Idle" /\ inFlightReqs'["r2"].lane = "read" /\ clientOps = 1) )
 

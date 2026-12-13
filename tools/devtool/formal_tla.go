@@ -159,6 +159,17 @@ func parseTLCStates(outStr string) (generated, distinct, left int64, ok bool) {
 	return g, d, l, true
 }
 
+func extractTLCWarnings(outStr string) []string {
+	var warnings []string
+	for _, line := range strings.Split(outStr, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.Contains(trimmed, "Warning:") || strings.Contains(trimmed, "*** Warnings:") {
+			warnings = append(warnings, trimmed)
+		}
+	}
+	return warnings
+}
+
 func checkCleanTLADir(dir string) {
 	entries, err := os.ReadDir(dir)
 	wt.Chk(err)
@@ -217,7 +228,10 @@ func cmdFormalTLA(args []string) error {
 		sanyCmd := exec.Command(javaBin, sanyArgs...)
 		sanyCmd.Dir = tlaDir
 		sanyOut, sanyErr := sanyCmd.CombinedOutput()
-		wt.Reqf(sanyErr == nil, "SANY2 failed:\n%s", string(sanyOut))
+		sanyOutStr := string(sanyOut)
+		wt.Reqf(sanyErr == nil, "SANY2 failed:\n%s", sanyOutStr)
+		sanyWarnings := extractTLCWarnings(sanyOutStr)
+		wt.Reqf(len(sanyWarnings) == 0, "SANY2 emitted unexpected warnings (%d): %v\n%s", len(sanyWarnings), sanyWarnings, sanyOutStr)
 		sanyElapsed := time.Since(sanyStart).Milliseconds()
 		fmt.Printf("SANY2 ok (%d modules: %d models + %d trace validators, %dms)\n", len(allSpecs), len(specFiles), len(traceSpecFiles), sanyElapsed)
 
@@ -253,6 +267,10 @@ func cmdFormalTLA(args []string) error {
 			outStr := string(outBytes)
 			wt.Reqf(runErr == nil && strings.Contains(outStr, "Model checking completed. No error has been found."),
 				"TLC model %s (%s) failed: err=%v\n%s", mc.Name, mc.Config, runErr, outStr)
+			modelWarnings := extractTLCWarnings(outStr)
+			wt.Reqf(len(modelWarnings) == 0,
+				"TLC model %s (%s) emitted unexpected warnings (%d): %v\n%s",
+				mc.Name, mc.Config, len(modelWarnings), modelWarnings, outStr)
 
 			generated, distinct, left, parsed := parseTLCStates(outStr)
 			wt.Reqf(parsed && generated > 0 && distinct > 0,
@@ -281,7 +299,7 @@ func cmdFormalTLA(args []string) error {
 
 		genStart := time.Now()
 		goBin := resolveTraceGoBin()
-		genCmd := exec.Command(goBin, "test", "-mod=readonly", "-count=1",
+		genCmd := exec.Command(goBin, "test", "-mod=readonly", "-race", "-count=1",
 			"-run", "^(TestEmitLSPServerTLATrace|TestEmitIndexCoordTLATrace|TestEmitRenderCacheTLATraces)$",
 			"./internal/lsp", "./internal/rendercache")
 		genCmd.Dir = root
@@ -343,6 +361,10 @@ func cmdFormalTLA(args []string) error {
 			} else {
 				wt.Reqf(runErr == nil && strings.Contains(outStr, "Model checking completed. No error has been found."),
 					"positive trace %s (%s) failed TLC: err=%v\n%s", tc.Name, tc.TraceFile, runErr, outStr)
+				traceWarnings := extractTLCWarnings(outStr)
+				wt.Reqf(len(traceWarnings) == 0,
+					"positive trace %s (%s) emitted unexpected TLC warnings (%d): %v\n%s",
+					tc.Name, tc.TraceFile, len(traceWarnings), traceWarnings, outStr)
 				wt.Reqf(parsed && generated > 0 && distinct > 0,
 					"positive trace %s did not report valid positive state counts (parsed=%v generated=%d distinct=%d):\n%s",
 					tc.Name, parsed, generated, distinct, outStr)
