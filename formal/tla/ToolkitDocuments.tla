@@ -1,7 +1,7 @@
 -------------------------- MODULE ToolkitDocuments --------------------------
 (*
  * Foundation contract model for k8s-crd-toolkit/workspace.Documents
- * aligned to k8s-crd-toolkit v0.0.1-alpha.7 (workspace/documents.go).
+ * aligned to k8s-crd-toolkit v0.0.1 (workspace/documents.go).
  *
  * Authoritative upstream semantics:
  *   - Single monotonic `serial` counter serves Open, Change, and BeginRead.

@@ -1,11 +1,11 @@
 {
   "module": "github.com/lazysnail1024/k8s-crd-toolkit",
-  "version": "v0.0.1-alpha.7",
+  "version": "v0.0.1",
   "origin": "go-module-tag",
   "published": true,
-  "sourceSHA256": "188ebd4e05979721c7779020779bd5e0baa735db081b2ad3f48a76bce9d782dd",
+  "sourceSHA256": "82537fa4b11f2d216c170553e465ad05183406ff142e7d38371d6eaa2715433a",
   "contractSHA256": "30456eeab6cca3e24705c6cdfb5fc606157b64789fff103db367776043f2fe25",
-  "zipSHA256": "b27bca7ee77c72fdae278238fdaeefe354068b0c3b471c99c8edbf4d388b4538",
+  "zipSHA256": "8cdb6c0a9cb63dbbf87b33287c09537ab4304acfd0e23080b878b6e522f5e79a",
   "files": {
     "CONTRACT.md": "30456eeab6cca3e24705c6cdfb5fc606157b64789fff103db367776043f2fe25",
     "LICENSE": "265ef4492c50a2720eb5897c1f8a196f6170396115c90517ec40cd89c1549a26",

@@ -1,7 +1,7 @@
 ---------------------------- MODULE ToolkitIndex ----------------------------
 (*
  * Foundation contract model for k8s-crd-toolkit/index.Index
- * aligned to k8s-crd-toolkit v0.0.1-alpha.7 (index/index.go, index/query.go).
+ * aligned to k8s-crd-toolkit v0.0.1 (index/index.go, index/query.go).
  *
  * Authoritative upstream semantics:
  *   - Begin/Commit/Reuse/Remove tickets, Fresh vs Pending visibility, privately
