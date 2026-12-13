@@ -1,14 +1,12 @@
-# Argo CD language server - 0.0.1-alpha.9
+# Argo CD language server - 0.0.1
 
-This prerelease improves read-only `textDocument/definition` navigation for unrendered Helm templates and explicitly mapped local `repositories`, while keeping all diagnostic, rename, and performance boundaries intact.
+This first `0.0.1` native release adopts `k8s-crd-toolkit` `v0.0.1` (`toolkit-design-8`), adds a mandatory CI-enforced TLA+ formal verification and live Go-to-TLA+ NDJSON trace conformance suite, and delivers verified concurrency, proof-gating, render-cache, and analysis bug fixes discovered across three audit rounds.
 
-- Relaxes single-line scalar expression projection in `HelmSourceDocuments` to support common Sprig pipelines and function calls (`quote`, `default`, `printf`, `trunc`, `trimSuffix`, `required`, single-line `include`) and non-newline-crossing inline whitespace trim markers while preserving exact byte offsets and line ranges; control flow (`if`/`range`/`with`/`define`), multi-line actions, block injections (`toYaml | nindent`, `include ... | nindent`), dynamic keys, and dynamic target fields remain conservatively withheld.
-- Supplements `textDocument/definition` on static `spec.project` inside a valid Helm chart with an on-demand, zero-parse pre-screened scan of the chart's `templates/` directory, resolving static-name `AppProject` templates (preferring open buffers, skipping symlinks, isolating per-file failures, and merging deduplicated chart-local and workspace `s.facts` candidates with chart-local hits prioritized).
-- Adds strict `O(1)` local file navigation for `helm.valueFiles[]` and `helm.fileParameters[].path` in `Application` and `ApplicationSet` manifests when `.argocd-ls.yaml` defines explicit `repositories` mappings: cursor-segmented routing on multi-source `$<ref>/<subpath>` (prefix jumps to `spec.sources[].ref`; `/<subpath>` jumps directly to the verified local regular file at `0:0` and falls back to `ref` when unmapped or absent) and static relative path resolution on single-source and multi-source entries, enforced with `filepath.EvalSymlinks` and workspace/repository containment checks.
-- Keeps `didOpen`, `didChange`, background indexing, diagnostics, completion, hover, and cross-file rename/reference gates unchanged with zero added background memory or I/O overhead.
+- Upgrades `github.com/lazysnail1024/k8s-crd-toolkit` to `v0.0.1` (`41f6d94cbd7d136a92519e6c27cd71043d98b106`) with matching `contracts/toolkit.lock.json` and `contracts/toolkit-snapshot.json` digests.
+- Adds mandatory SANY2 + TLC model checking (13 models with zero-warning enforcement) and live `-race` Go-to-TLA+ NDJSON trace validation (8 positive traces and 10 tampered negative controls) covering `LSPServer`, `IndexCoord`, `ProofProtocol`, `AnalyzeRunner`, `RenderCacheFS`, `RenderWorkflow`, `WorkspaceLoad`, `WorkspaceConfig`, and `TransportFraming`.
+- Fixes verified concurrency, proof-protocol, and filesystem safety defects across `internal/lsp`, `internal/rendercache`, `internal/cli`, `internal/workspace`, and `internal/analysis`, including strict buffer-revision monotonicity across `ErrLimit` refusals and close/reopen cycles, independent `renderGen` revalidation gating, staged manifest-backed `rendercache` ownership and crash recovery, and pre/post-persist verification ordering in `render-check`.
+- Retains all `0.0.1-alpha.9` Helm template and explicit local `repositories` definition navigation improvements, diagnostic/rename safety gates, five-second CLI deadline, and memory/cancellation limits across the **2.0.0-3.6.1** compatibility window (370 bundled Argo CD releases).
 
-The five-second CLI deadline and existing memory, cancellation and foreground-query limits remain unchanged. The compatibility window remains **2.0.0-3.6.1** (370 bundled releases).
+Native archives target Linux amd64/arm64, macOS amd64/arm64, and Windows amd64, with build/source records, original legal notices, and `SHA256SUMS`.
 
-Native archives target Linux amd64/arm64, macOS amd64/arm64 and Windows amd64, with build/source records, original legal notices and `SHA256SUMS`.
-
-Previous prerelease tags and downloads remain unchanged. Native, editor and distribution evidence remain separate acceptance boundaries; this release does not claim publication to the Zed extension store.
+Previous prerelease tags and downloads remain unchanged. Native, editor, and distribution evidence remain separate acceptance boundaries; this release does not claim publication to the Zed extension store.
