@@ -10,10 +10,11 @@
  * @go: internal/cli/cmd_render.go:634-802 (openCustomRenderOutput exclusive lock,
  *      Link, Lstat->Rename, close)
  *
- * State-based safety properties (no vacuous self-checking latches):
- *   - NoCustomOutputSymlinkRace: symlinkTargetContent = "untouched" (neither
- *     atomic Link on fresh create nor POSIX Rename on overwrite ever writes
- *     through a symlink target).
+ * State-based safety invariants & action properties (no vacuous latches):
+ *   - NoCustomOutputSymlinkRace (action property): whenever generated.yaml is
+ *     a symlink, no worker may advance past initial Lstat, fresh-create Link
+ *     (must fail EEXIST and leave the symlink untouched), overwrite recheck
+ *     Lstat, PrePersistVerify (must set preFailed), or PostPersistVerify.
  *   - NoPrematureCleanReport: a worker whose artifact was tampered before
  *     PrePersistVerify (or whose PrePersistVerify failed) never publishes a
  *     clean report.json.
@@ -49,7 +50,6 @@ VARIABLES
     outGenContent,        \* "none" | "v1" | "v2" | "tampered"
     outGenKind,           \* "none" | "file" | "symlink"
     outGenInode,          \* Nat
-    symlinkTargetContent, \* "untouched" | "v1" | "v2" (victim file pointed to by adversarial symlink)
     outRepKind,           \* "none" | "clean" | "failure"
     outRepOwner,          \* "none" \cup Workers
     outRepSource,         \* "none" | "v1" | "v2"
@@ -67,7 +67,7 @@ VARIABLES
     postPersistSecondFail \* TRUE if second failure persist failed after lock loss (worker exits Failed)
 
 vars == <<chartVer, lockOwner, lockInode, outGenContent, outGenKind, outGenInode,
-          symlinkTargetContent, outRepKind, outRepOwner, outRepSource, outRepDiagVer,
+          outRepKind, outRepOwner, outRepSource, outRepDiagVer,
           nextInode, advBudget, wState, postVerifyTamper,
           posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -89,7 +89,6 @@ Init ==
     /\ outGenContent = "none"
     /\ outGenKind = "none"
     /\ outGenInode = 0
-    /\ symlinkTargetContent = "untouched"
     /\ outRepKind = "none"
     /\ outRepOwner = "none"
     /\ outRepSource = "none"
@@ -127,7 +126,7 @@ RenderStart(w) ==
                               lstatWasNone               |-> TRUE,
                               preFailed                  |-> FALSE,
                               artTamperedBeforePreVerify |-> FALSE]]
-    /\ UNCHANGED <<chartVer, outGenContent, outGenKind, outGenInode, symlinkTargetContent,
+    /\ UNCHANGED <<chartVer, outGenContent, outGenKind, outGenInode,
                    outRepKind, outRepOwner, outRepSource, outRepDiagVer, advBudget,
                    postVerifyTamper, posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -143,7 +142,7 @@ WriteGenLstat(w) ==
                                  !.lstatInode   = outGenInode,
                                  !.lstatWasNone = (outGenKind = "none")]]
     /\ UNCHANGED <<chartVer, lockOwner, lockInode, outGenContent, outGenKind, outGenInode,
-                   symlinkTargetContent, outRepKind, outRepOwner, outRepSource, outRepDiagVer,
+                   outRepKind, outRepOwner, outRepSource, outRepDiagVer,
                    nextInode, advBudget, postVerifyTamper,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -153,19 +152,18 @@ WriteGenFreshLink(w) ==
     /\ nextInode <= 8
     /\ IF lockOwner # w \/ lockInode # wState[w].lockSnap THEN
            /\ wState' = [wState EXCEPT ![w].pc = "CloseCheckLock"]
-           /\ UNCHANGED <<outGenContent, outGenKind, outGenInode, nextInode, symlinkTargetContent>>
+           /\ UNCHANGED <<outGenContent, outGenKind, outGenInode, nextInode>>
        ELSE IF outGenKind # "none" THEN
-           \* Kernel linkat refuses with EEXIST whenever symlink or file appeared;
-           \* symlinkTargetContent is NEVER written.
+           \* Kernel linkat refuses with EEXIST whenever a symlink or file appeared,
+           \* leaving outGenKind untouched and aborting to CloseCheckLock.
            /\ wState' = [wState EXCEPT ![w].pc = "CloseCheckLock"]
-           /\ UNCHANGED <<outGenContent, outGenKind, outGenInode, nextInode, symlinkTargetContent>>
+           /\ UNCHANGED <<outGenContent, outGenKind, outGenInode, nextInode>>
        ELSE
-           /\ outGenContent'        = wState[w].renderedVer
-           /\ outGenKind'           = "file"
-           /\ outGenInode'          = nextInode
-           /\ nextInode'            = nextInode + 1
-           /\ symlinkTargetContent' = symlinkTargetContent
-           /\ wState'               = [wState EXCEPT ![w].pc = "CheckGenerated"]
+           /\ outGenContent' = wState[w].renderedVer
+           /\ outGenKind'    = "file"
+           /\ outGenInode'   = nextInode
+           /\ nextInode'     = nextInode + 1
+           /\ wState'        = [wState EXCEPT ![w].pc = "CheckGenerated"]
     /\ UNCHANGED <<chartVer, lockOwner, lockInode, outRepKind, outRepOwner, outRepSource, outRepDiagVer,
                    advBudget, postVerifyTamper,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
@@ -178,7 +176,7 @@ WriteGenRecheckLstat(w) ==
        ELSE
            /\ wState' = [wState EXCEPT ![w].pc = "BeforeWriteGenRename"]
     /\ UNCHANGED <<chartVer, lockOwner, lockInode, outGenContent, outGenKind, outGenInode,
-                   symlinkTargetContent, outRepKind, outRepOwner, outRepSource, outRepDiagVer,
+                   outRepKind, outRepOwner, outRepSource, outRepDiagVer,
                    nextInode, advBudget, postVerifyTamper,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -196,7 +194,7 @@ WriteGenRename(w) ==
           /\ nextInode'         = nextInode + 1
           /\ posixRenameToctou' = (posixRenameToctou \/ swappedInWindow)
           /\ wState'            = [wState EXCEPT ![w].pc = "CheckGenerated"]
-    /\ UNCHANGED <<chartVer, lockOwner, lockInode, symlinkTargetContent,
+    /\ UNCHANGED <<chartVer, lockOwner, lockInode,
                    outRepKind, outRepOwner, outRepSource, outRepDiagVer,
                    advBudget, postVerifyTamper, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -208,7 +206,7 @@ CheckGenerated(w) ==
                           !.pc         = "PrePersistVerify",
                           !.checkedVer = wState[w].renderedVer]]
     /\ UNCHANGED <<chartVer, lockOwner, lockInode, outGenContent, outGenKind, outGenInode,
-                   symlinkTargetContent, outRepKind, outRepOwner, outRepSource, outRepDiagVer,
+                   outRepKind, outRepOwner, outRepSource, outRepDiagVer,
                    nextInode, advBudget, postVerifyTamper,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -222,7 +220,7 @@ PrePersistVerify(w) ==
                   \/ outGenContent # wState[w].renderedVer
        IN wState' = [wState EXCEPT ![w] = [@ EXCEPT !.pc = "PersistReport", !.preFailed = bad]]
     /\ UNCHANGED <<chartVer, lockOwner, lockInode, outGenContent, outGenKind, outGenInode,
-                   symlinkTargetContent, outRepKind, outRepOwner, outRepSource, outRepDiagVer,
+                   outRepKind, outRepOwner, outRepSource, outRepDiagVer,
                    nextInode, advBudget, postVerifyTamper,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -245,7 +243,7 @@ PersistReport(w) ==
            /\ outRepDiagVer' = wState[w].checkedVer
            /\ wState'        = [wState EXCEPT ![w].pc = "PostPersistVerify"]
     /\ UNCHANGED <<chartVer, lockOwner, lockInode, outGenContent, outGenKind, outGenInode,
-                   symlinkTargetContent, nextInode, advBudget, postVerifyTamper,
+                   nextInode, advBudget, postVerifyTamper,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
 \* Step 4c: post-persist checkUnchanged + verifyArtifact (cmd_render.go:516-520)
@@ -261,7 +259,7 @@ PostPersistVerify(w) ==
           ELSE
               wState' = [wState EXCEPT ![w].pc = "SealCheck"]
     /\ UNCHANGED <<chartVer, lockOwner, lockInode, outGenContent, outGenKind, outGenInode,
-                   symlinkTargetContent, outRepKind, outRepOwner, outRepSource, outRepDiagVer,
+                   outRepKind, outRepOwner, outRepSource, outRepDiagVer,
                    nextInode, advBudget, postVerifyTamper,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -281,7 +279,7 @@ PostPersistFailureReport(w) ==
            /\ wState'                = [wState EXCEPT ![w].pc = "CloseCheckLock"]
            /\ UNCHANGED <<outRepKind, outRepOwner, outRepSource, outRepDiagVer>>
     /\ UNCHANGED <<chartVer, lockOwner, lockInode, outGenContent, outGenKind, outGenInode,
-                   symlinkTargetContent, nextInode, advBudget, postVerifyTamper,
+                   nextInode, advBudget, postVerifyTamper,
                    posixRenameToctou, posixLockUnlinkToctou>>
 
 \* Step 4e: seal() -> custom.check() before returning Done (cmd_render.go:528)
@@ -292,7 +290,7 @@ SealCheck(w) ==
        ELSE
            wState' = [wState EXCEPT ![w].pc = "CloseCheckLock"]
     /\ UNCHANGED <<chartVer, lockOwner, lockInode, outGenContent, outGenKind, outGenInode,
-                   symlinkTargetContent, outRepKind, outRepOwner, outRepSource, outRepDiagVer,
+                   outRepKind, outRepOwner, outRepSource, outRepDiagVer,
                    nextInode, advBudget, postVerifyTamper,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -305,7 +303,7 @@ CloseCheckLock(w) ==
           ELSE
               wState' = [wState EXCEPT ![w].pc = targetTerminal]
     /\ UNCHANGED <<chartVer, lockOwner, lockInode, outGenContent, outGenKind, outGenInode,
-                   symlinkTargetContent, outRepKind, outRepOwner, outRepSource, outRepDiagVer,
+                   outRepKind, outRepOwner, outRepSource, outRepDiagVer,
                    nextInode, advBudget, postVerifyTamper,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -318,7 +316,7 @@ CloseRemoveLock(w) ==
           /\ lockInode'             = 0
           /\ posixLockUnlinkToctou' = (posixLockUnlinkToctou \/ swappedLock)
           /\ wState'                = [wState EXCEPT ![w].pc = targetTerminal]
-    /\ UNCHANGED <<chartVer, outGenContent, outGenKind, outGenInode, symlinkTargetContent,
+    /\ UNCHANGED <<chartVer, outGenContent, outGenKind, outGenInode,
                    outRepKind, outRepOwner, outRepSource, outRepDiagVer, nextInode, advBudget,
                    postVerifyTamper, posixRenameToctou, postPersistSecondFail>>
 
@@ -329,7 +327,7 @@ MutateChart(v) ==
     /\ chartVer'         = v
     /\ advBudget'        = advBudget - 1
     /\ postVerifyTamper' = MarkPostVerifyTamper
-    /\ UNCHANGED <<lockOwner, lockInode, outGenContent, outGenKind, outGenInode, symlinkTargetContent,
+    /\ UNCHANGED <<lockOwner, lockInode, outGenContent, outGenKind, outGenInode,
                    outRepKind, outRepOwner, outRepSource, outRepDiagVer, nextInode, wState,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -346,7 +344,7 @@ ExternalReplaceWithSymlink ==
                                 THEN [wState[w] EXCEPT !.artTamperedBeforePreVerify = TRUE]
                                 ELSE wState[w]]
     /\ postVerifyTamper' = MarkPostVerifyTamper
-    /\ UNCHANGED <<chartVer, lockOwner, lockInode, symlinkTargetContent,
+    /\ UNCHANGED <<chartVer, lockOwner, lockInode,
                    outRepKind, outRepOwner, outRepSource, outRepDiagVer, nextInode,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -362,7 +360,7 @@ ExternalTamperGenContent ==
                                 THEN [wState[w] EXCEPT !.artTamperedBeforePreVerify = TRUE]
                                 ELSE wState[w]]
     /\ postVerifyTamper' = MarkPostVerifyTamper
-    /\ UNCHANGED <<chartVer, lockOwner, lockInode, outGenKind, outGenInode, symlinkTargetContent,
+    /\ UNCHANGED <<chartVer, lockOwner, lockInode, outGenKind, outGenInode,
                    outRepKind, outRepOwner, outRepSource, outRepDiagVer, nextInode,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -374,7 +372,7 @@ ExternalTamperLockDelete ==
     /\ lockInode'        = 0
     /\ advBudget'        = advBudget - 1
     /\ postVerifyTamper' = MarkPostVerifyTamper
-    /\ UNCHANGED <<chartVer, outGenContent, outGenKind, outGenInode, symlinkTargetContent,
+    /\ UNCHANGED <<chartVer, outGenContent, outGenKind, outGenInode,
                    outRepKind, outRepOwner, outRepSource, outRepDiagVer, nextInode, wState,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -387,7 +385,7 @@ ExternalTamperLockReplace ==
     /\ nextInode'        = nextInode + 1
     /\ advBudget'        = advBudget - 1
     /\ postVerifyTamper' = MarkPostVerifyTamper
-    /\ UNCHANGED <<chartVer, outGenContent, outGenKind, outGenInode, symlinkTargetContent,
+    /\ UNCHANGED <<chartVer, outGenContent, outGenKind, outGenInode,
                    outRepKind, outRepOwner, outRepSource, outRepDiagVer, wState,
                    posixRenameToctou, posixLockUnlinkToctou, postPersistSecondFail>>
 
@@ -419,10 +417,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* STATE-BASED SAFETY INVARIANTS (all non-vacuous and falsifiable)
-
-NoCustomOutputSymlinkRace ==
-    symlinkTargetContent = "untouched"
+\* STATE-BASED SAFETY INVARIANTS & ACTION PROPERTIES (all non-vacuous and falsifiable)
 
 NoPrematureCleanReport ==
     \A w \in Workers :
@@ -451,5 +446,24 @@ ExclusiveLockMutualExclusion ==
         wState[w].pc \notin {"Idle", "Done", "Failed"}
         /\ lockOwner = w
         /\ lockInode = wState[w].lockSnap}) <= 1
+
+\* Action property (non-vacuous and falsifiable): whenever generated.yaml is a symlink,
+\* no worker stepping from Lstat, fresh-create Link (must refuse EEXIST and preserve
+\* outGenKind = "symlink"), overwrite recheck Lstat, PrePersistVerify (must flag preFailed),
+\* or PostPersistVerify (must not reach SealCheck) may accept or overwrite the symlink.
+NoCustomOutputSymlinkRace ==
+    [][\A w \in Workers :
+        (outGenKind = "symlink" /\ wState'[w].pc # wState[w].pc) =>
+            /\ (wState[w].pc = "BeforeWriteGenLstat" =>
+                    wState'[w].pc \notin {"BeforeWriteGenLink", "BeforeWriteGenRecheckLstat"})
+            /\ (wState[w].pc = "BeforeWriteGenLink" =>
+                    /\ wState'[w].pc # "CheckGenerated"
+                    /\ outGenKind' = "symlink")
+            /\ (wState[w].pc = "BeforeWriteGenRecheckLstat" =>
+                    wState'[w].pc # "BeforeWriteGenRename")
+            /\ (wState[w].pc = "PrePersistVerify" =>
+                    (wState'[w].pc = "PersistReport" => wState'[w].preFailed))
+            /\ (wState[w].pc = "PostPersistVerify" =>
+                    wState'[w].pc # "SealCheck")]_vars
 
 =============================================================================

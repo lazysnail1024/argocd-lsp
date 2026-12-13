@@ -74,3 +74,23 @@ func TestParseTLCStates(t *testing.T) {
 		}
 	})
 }
+
+func TestExtractTLCWarnings(t *testing.T) {
+	t.Run("CleanOutput", func(t *testing.T) {
+		out := "Model checking completed. No error has been found.\n10 states generated, 5 distinct states found, 0 states left on queue.\n"
+		if got := extractTLCWarnings(out); len(got) != 0 {
+			t.Fatalf("expected no warnings, got %v", got)
+		}
+	})
+	t.Run("DetectsTLCAndSANYWarnings", func(t *testing.T) {
+		out := strings.Join([]string{
+			"Warning: Temporal properties were checked under symmetry.",
+			"*** Warnings: 1",
+			"Model checking completed. No error has been found.",
+		}, "\n")
+		got := extractTLCWarnings(out)
+		if len(got) != 2 {
+			t.Fatalf("expected 2 warning lines, got %d: %v", len(got), got)
+		}
+	})
+}
